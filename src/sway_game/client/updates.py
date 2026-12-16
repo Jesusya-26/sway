@@ -210,7 +210,11 @@ try {
 
 def replace_launcher(release, progress):
     """Check a newer build from the publisher and hand off to an independent process."""
-    if not getattr(sys, "frozen", False) or os.name != "nt" or not isinstance(release, LauncherRelease):
+    if (
+        sys.platform != "win32"
+        or not getattr(sys, "frozen", False)
+        or not isinstance(release, LauncherRelease)
+    ):
         raise ValueError("Standalone launcher required")
     if version_key(release.version) <= version_key(LAUNCHER_VERSION):
         raise ValueError("Stale launcher")

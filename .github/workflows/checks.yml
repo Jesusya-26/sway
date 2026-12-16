@@ -15,8 +15,8 @@ jobs:
     env:
       SWAY_TEST_DSN: postgresql://postgres:ci_sway@127.0.0.1/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked --all-extras --python 3.12
       - run: make check
       - run: make server
@@ -35,8 +35,8 @@ jobs:
     needs: checks
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked --all-extras --python 3.12
       - run: uv run --no-sync python tools/smoke.py
       - run: uv run --no-sync pyinstaller --noconfirm --distpath artifacts/windows --workpath artifacts/pack sway.spec
@@ -59,7 +59,7 @@ jobs:
           $p = Start-Process -FilePath 'artifacts/SWAY Launcher.exe' -WindowStyle Hidden -ArgumentList '--smoke-test' -PassThru
           if (-not $p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Launcher smoke test failed' }
       - run: uv run --no-sync python tools/package_launcher.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           if-no-files-found: error
           name: SWAY-Remastered-win64
@@ -76,10 +76,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: SWAY-Remastered-win64
           path: out
