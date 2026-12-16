@@ -1,0 +1,16 @@
+/.venv/
+/.cache/
+/build/
+/dist/
+/artifacts/
+/.idea/
+.env
+*.py[cod]
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+*.log
+*.db-journal
+*.sqlite3

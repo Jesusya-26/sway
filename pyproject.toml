@@ -1,0 +1,47 @@
+[project]
+name = "sway-remastered"
+version = "1.5.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["websockets>=15,<16", "httpx>=0.27,<0.29"]
+
+[project.optional-dependencies]
+client = ["pygame==2.6.1", "pygame-gui==0.6.0", "qrcode>=8,<9", "keyring>=25,<26"]
+server = [
+    "fastapi>=0.136,<1",
+    "pydantic>=2,<3",
+    "uvicorn>=0.40,<1",
+    "psycopg[binary]>=3.2,<3.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "psutil>=6",
+    "ruff>=0.11",
+    "mypy>=1.15",
+    "pyinstaller>=6.13,<7",
+    "httpx2>=2.18.1",
+]
+
+[tool.uv]
+package = false
+constraint-dependencies = ["starlette>=1.3.1", "setuptools>=84.1.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 108
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "D1"]
+[tool.ruff.lint.per-file-ignores]
+"src/sway_game/server/application.py" = ["B008"]
+"tools/smoke.py" = ["E402"]
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+ignore_missing_imports = true
+check_untyped_defs = true

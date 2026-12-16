@@ -1,0 +1,29 @@
+# Include from the http block. Configure the site's hostname and certificate paths.
+limit_req_zone $binary_remote_addr zone=sway_requests:10m rate=10r/s;
+map $http_upgrade $sway_connection { default upgrade; '' close; }
+server {
+    listen 443 ssl;
+    server_name sway.jesusya.org;
+    ssl_certificate /etc/letsencrypt/live/sway.jesusya.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sway.jesusya.org/privkey.pem;
+    client_max_body_size 272k;
+    location / { return 404; }
+    location /releases/ {
+        alias /srv/sway/releases/;
+        add_header Cache-Control "no-cache";
+    }
+    location ~ "^/avatars/img-[0-9a-f]{64}$" {
+        proxy_pass http://127.0.0.1:8123;
+    }
+    location ~ ^/(device(/token)?|profile|ranking|presence|logout|rooms(/[A-Z0-9]+)?|play/[A-Z0-9]+)$ {
+        limit_req zone=sway_requests burst=15 nodelay;
+        access_log off;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $sway_connection;
+        proxy_set_header X-Sway-Key "";
+        proxy_set_header Host $host;
+        proxy_read_timeout 45s;
+        proxy_pass http://127.0.0.1:8123;
+    }
+}

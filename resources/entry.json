@@ -1,0 +1,19 @@
+{
+  "text_entry_line": {
+    "colours": {
+      "dark_bg": "#201219",
+      "selected_bg": "#922539",
+      "normal_text": "#FFF2D8",
+      "selected_text": "#FFF2D8",
+      "normal_border": "#B88A5C",
+      "focused_border": "#F3C280",
+      "hovered_border": "#F3C280",
+      "text_cursor": "#F3C280"
+    },
+    "misc": {
+      "border_width": "1",
+      "shadow_width": "0",
+      "padding": "7,2"
+    }
+  }
+}

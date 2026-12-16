@@ -1,0 +1,47 @@
+name: sway
+services:
+  sway-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sway
+      POSTGRES_USER: sway
+      POSTGRES_PASSWORD: ${SWAY_DB_PASSWORD:?Set SWAY_DB_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sway -d sway"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+    networks: [private]
+  sway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      sway-db:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      DATABASE_URL: postgresql://sway:${SWAY_DB_PASSWORD:?Set SWAY_DB_PASSWORD}@sway-db:5432/sway
+      SWAY_BOT_SECRET: ${SWAY_BOT_SECRET:?Set SWAY_BOT_SECRET}
+      SHBOT_NAME: ${SHBOT_NAME:?Set SHBOT_NAME}
+      SHBOT_API: ${SHBOT_API:-http://api:8080}
+    networks: [private, shbot]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8123/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  data:
+networks:
+  private:
+    internal: true
+  shbot:
+    external: true
+    name: ${SHBOT_NETWORK:-sw-bot_default}

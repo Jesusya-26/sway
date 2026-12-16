@@ -1,48 +1,39 @@
-# -*- mode: python ; coding: utf-8 -*-
+"""Bundle desktop resources and credential backends while excluding server-only packages."""
 
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
-block_cipher = None
-
-import os, pygame_gui
-pygame_data_loc = os.path.join(os.path.dirname(pygame_gui.__file__), 'data')
-path_theme = os.path.join('resources', 'themes')
-font_path = os.path.join('resources', 'fonts')
-
-a = Analysis(['sway.py'],
-             pathex=[],
-             binaries=[],
-             datas=[(os.path.join(font_path, 'Gang of Three.ttf'), 'resources/fonts'),
-                    (os.path.join(font_path, 'rusmadeinchinav2.ttf'), 'resources/fonts'),
-                    (os.path.join(font_path, 'HanZi.ttf'), 'resources/fonts'),
-                    (os.path.join(path_theme, 'sway_theme.json'), 'resources/themes'),
-                    (pygame_data_loc, os.path.join('pygame_gui', 'data'))],
-             hiddenimports=[],
-             hookspath=[],
-             hooksconfig={},
-             runtime_hooks=[],
-             excludes=[],
-             win_no_prefer_redirects=False,
-             win_private_assemblies=False,
-             cipher=block_cipher,
-             noarchive=False)
-pyz = PYZ(a.pure, a.zipped_data,
-             cipher=block_cipher)
-
-exe = EXE(pyz,
-          a.scripts,
-          a.binaries,
-          a.zipfiles,
-          a.datas,  
-          [],
-          name='sway',
-          debug=False,
-          bootloader_ignore_signals=False,
-          strip=False,
-          upx=True,
-          upx_exclude=[],
-          runtime_tmpdir=None,
-          console=False,
-          disable_windowed_traceback=False,
-          target_arch=None,
-          codesign_identity=None,
-          entitlements_file=None , icon='icon.ico')
+root = Path(SPECPATH)
+assets = root / "resources"
+assert all((assets / "score" / f"{name}.ogg").is_file() for name in ("dusk", "crossing"))
+datas = [(str(assets / x), "resources/" + x) for x in ("landscapes", "score", "fonts")]
+datas.extend((str(path), "resources/cards") for path in (assets / "cards").glob("*.jpg"))
+datas.append((str(assets / "entry.json"), "resources"))
+datas.extend(
+    [
+        (str(assets / "back_and_buttons/icon.jpg"), "resources/back_and_buttons"),
+        (str(root / "src/sway_game/content/cards.json"), "sway_game/content"),
+    ]
+)
+for package in ("pygame_gui", "pygame"):
+    datas += collect_data_files(package)
+datas += copy_metadata("keyring")
+a = Analysis(
+    ["sway.py"],
+    pathex=[str(root / "src")],
+    datas=datas,
+    hiddenimports=["keyring.backends.Windows", "websockets.asyncio.client"],
+    excludes=["numpy", "tkinter", "psycopg", "pytest", "uvicorn", "fastapi", "mypy"],
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="SWAY REMASTERED",
+    console=False,
+    icon="icon.ico",
+    upx=False,
+)
+coll = COLLECT(exe, a.binaries, a.datas, name="SWAY REMASTERED", upx=False)

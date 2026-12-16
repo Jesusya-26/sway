@@ -1,0 +1,39 @@
+name: Deploy SWAY
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: sway-production
+jobs:
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch published packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$GITHUB_REF_NAME" -D packages \
+            -p 'SWAY-Remastered-*-win64.zip' -p 'SWAY-Launcher-*-win64.exe' \
+            -p latest.json -p launcher-latest.json
+          python3 deploy/verify.py packages "$GITHUB_REF_NAME"
+      - name: Install on swbot
+        env:
+          SSH_KEY: ${{ secrets.SWAY_SSH_KEY }}
+          HOST_KEY: ${{ secrets.SWAY_KNOWN_HOSTS }}
+          TARGET: ${{ vars.SWAY_SSH_TARGET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$HOST_KEY" > "$RUNNER_TEMP/hosts"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          tar czf - .dockerignore src pyproject.toml uv.lock deploy packages |
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -i "$RUNNER_TEMP/key" "$TARGET" \
+              "set -eu; cd /opt/sway; mkdir $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT; cd $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT; tar xzf -; bash deploy/install.sh $GITHUB_REF_NAME"

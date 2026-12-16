@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!uv.lock
+!src/
+!src/sway_game/
+!src/sway_game/**
+src/sway_game/client/
+**/__pycache__/

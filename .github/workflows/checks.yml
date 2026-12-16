@@ -1,0 +1,100 @@
+name: SWAY
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ci_sway
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 4s --health-retries 10
+    env:
+      SWAY_TEST_DSN: postgresql://postgres:ci_sway@127.0.0.1/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --all-extras --python 3.12
+      - run: make check
+      - run: make server
+      - name: Validate release versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os, re, runpy, tomllib
+          versions = runpy.run_path("src/sway_game/__init__.py")
+          for key in ("VERSION", "LAUNCHER_VERSION"):
+              assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[key])
+          assert os.environ["GITHUB_REF_NAME"] == "v" + versions["VERSION"]
+          assert tomllib.load(open("pyproject.toml", "rb"))["project"]["version"] == versions["VERSION"]
+          PY
+  package:
+    needs: checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --all-extras --python 3.12
+      - run: uv run --no-sync python tools/smoke.py
+      - run: uv run --no-sync pyinstaller --noconfirm --distpath artifacts/windows --workpath artifacts/pack sway.spec
+      - name: Smoke test
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          $p = Start-Process -FilePath 'artifacts/windows/SWAY REMASTERED/SWAY REMASTERED.exe' -WindowStyle Hidden -ArgumentList '--smoke-test' -PassThru
+          if (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) { throw 'Smoke test failed' }
+      - run: uv run --no-sync python tools/package.py
+      - name: Build and verify launcher
+        env:
+          SWAY_GAME_URL: ${{ vars.SWAY_GAME_URL }}
+          SWAY_RELEASE_URL: ${{ vars.SWAY_RELEASE_URL }}
+          SDL_VIDEODRIVER: dummy
+        run: |
+          uv run --no-sync pyinstaller --noconfirm --distpath artifacts --workpath artifacts/pack launcher.spec
+          if ($LASTEXITCODE) { throw 'Launcher build failed' }
+          $p = Start-Process -FilePath 'artifacts/SWAY Launcher.exe' -WindowStyle Hidden -ArgumentList '--smoke-test' -PassThru
+          if (-not $p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Launcher smoke test failed' }
+      - run: uv run --no-sync python tools/package_launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: error
+          name: SWAY-Remastered-win64
+          path: |
+            artifacts/SWAY-Remastered-*.zip*
+            artifacts/latest.json
+
+            artifacts/launcher/*
+
+  release:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: SWAY-Remastered-win64
+          path: out
+      - name: Publish verified Windows packages and sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git archive --prefix="sway-$GITHUB_REF_NAME/" --format=zip -o "out/sway-$GITHUB_REF_NAME-src.zip" HEAD
+          cd out
+          sha256sum -c ./*.zip.sha256
+          mv launcher/latest.json launcher-latest.json
+          mv launcher/*.exe ./
+          python3 ../deploy/verify.py . "$GITHUB_REF_NAME"
+          sha256sum ./*.exe > launcher.sha256
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "SWAY Remastered ${GITHUB_REF_NAME#v}" \
+            ./*.zip ./*.sha256 ./*.exe latest.json launcher-latest.json
