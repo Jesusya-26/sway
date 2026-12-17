@@ -155,10 +155,11 @@ def cover(src, size, focus=0.5):
     return pg.transform.smoothscale(src.subsurface(box), size)
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=8)
 def background(key, size, flip=False):
     """Fill the viewport with scenery and preserve both HUD margins on village maps."""
-    src = pg.image.load(str(ASSETS / "landscapes" / (key + ".png"))).convert()
+    # Menu preloading uses private software surfaces without accessing the window.
+    src = pg.image.load(str(ASSETS / "landscapes" / (key + ".png"))).convert(32)
     if key in ("valley", "valley_iva"):
         # Keep the villages just inside the two HUD margins. Extend the edges
         # behind the controls so the field stays continuous at every scale.

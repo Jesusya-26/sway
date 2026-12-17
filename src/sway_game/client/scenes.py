@@ -86,7 +86,7 @@ def home(a):
         ("Настройки", "settings"),
     ]
     areas = [(axis - 209, 310 + i * 56, 418, 56) for i in range(len(menu))]
-    hot = next((i for i, b in enumerate(areas) if u.hot(b)), 0)
+    hot = next((i for i, b in enumerate(areas) if u.hot(b)), None)
     for i, ((name, act), b) in enumerate(zip(menu, areas, strict=True)):
         y = b[1] + 28
         if hot == i:
@@ -97,6 +97,8 @@ def home(a):
         u.hit(b, act)
     u.line(axis - 193, 672, axis + 193, 672, FAINT)
     account = (axis - 210, 688, 420, 72)
+    if u.hot(account):
+        u.stroke((axis - 238, 684, 476, 80), RUBY)
     if a.profile:
         p = a.profile
         u.picture(p["avatar"], (108, 695, 54, 58), GOLD)
@@ -361,6 +363,7 @@ def online(a):
     """Present room creation, code entry and any existing seat or bot invitation."""
     u = a.ui
     u.page("Сетевая игра", "bridge")
+    available = a.loading != "room"
     if a.rooms.get("active"):
         u.title("У вас есть комната", 720, 312, 43, "center")
         u.button(
@@ -368,6 +371,7 @@ def online(a):
             (484, 433, 472, 70),
             ("join", a.rooms["active"]),
             "red",
+            enabled=available,
             size=24,
         )
         return
@@ -380,20 +384,25 @@ def online(a):
         22,
     )
     for i, v in enumerate(VILLAGES):
-        u.button(v, (145, 465 + i * 79, 430, 62), ("create", i), "red" if i == 0 else "plain", size=23)
+        u.button(
+            v, (145, 465 + i * 79, 430, 62), ("create", i), "red" if i == 0 else "plain", available, size=23
+        )
     u.line(720, 185, 720, 649, FAINT)
     u.title("Присоединиться", 865, 218, 36)
     u.label("Код комнаты", 865, 294)
-    u.button("Войти по коду", (865, 414, 430, 58), "join_code", "red")
+    u.button("Войти по коду", (865, 414, 430, 58), "join_code", "red", available)
     if a.rooms.get("invited"):
-        u.button("Принять приглашение", (865, 524, 430, 58), ("join", a.rooms["invited"]), "gold")
-    u.button("Обновить приглашения", (865, 606, 430, 49), "lookup", "link")
+        u.button(
+            "Принять приглашение", (865, 524, 430, 58), ("join", a.rooms["invited"]), "gold", available
+        )
+    u.button("Обновить приглашения", (865, 606, 430, 49), "lookup", "link", not a.loading)
 
 
 def lobby(a):
     """Show both players' connection and mode choices and the host's start controls."""
     u, r = a.ui, a.room
     u.page("Комната   " + r["code"], "bridge", "leave")
+    available = bool(r["members"]) and not a.offline and not a.lobby_action
     if r.get("invite"):
         u.button("Скопировать приглашение", (882, 38, 353, 50), "invite")
     for i in range(2):
@@ -418,9 +427,11 @@ def lobby(a):
     u.text("120 с на ход", 720, 366, 20, IVORY, True)
     u.text("2 совета    /    30 раундов", 720, 405, 18, MUTED)
     for i, label in enumerate(["Товарищеская", "Рейтинговая"]):
-        u.button(label, (400 + i * 329, 581, 311, 56), ("ready", bool(i)), "red" if i else "plain")
+        u.button(
+            label, (400 + i * 329, 581, 311, 56), ("ready", bool(i)), "red" if i else "plain", available
+        )
     if r["host"]:
-        u.button("Начать сражение", (484, 680, 472, 68), "start", "ink", size=25)
+        u.button("Начать сражение", (484, 680, 472, 68), "start", "ink", available, size=25)
     else:
         u.text("Матч запустит создатель комнаты", 720, 713, 22)
 
@@ -443,12 +454,34 @@ def profile(a):
     tabs(
         u,
         [("all", "Все"), ("ranked", "Рейтинг"), ("friendly", "С друзьями")],
-        p["mode"],
+        a.filter_mode if a.loading == "filter" else p["mode"],
         558,
         153,
         254,
         "filter",
     )
+    pending = a.loading == "filter" and a.filter_mode != p["mode"]
+    if not pending:
+        profile_totals(u, p)
+    for i, (name, act) in enumerate(
+        [
+            ("История", "history"),
+            ("Статистика", "stats"),
+            ("Изменить профиль", "edit"),
+            ("Выйти из аккаунта", "logout"),
+        ]
+    ):
+        u.button(
+            name,
+            (560 + i % 2 * 380, 620 + i // 2 * 66, 363, 54),
+            act,
+            "red" if i == 0 else "plain",
+            enabled=not pending or i >= 2,
+        )
+
+
+def profile_totals(u, p):
+    """Show only totals belonging to the selected mode."""
     d = CounterView(p["statistics"])
     g = max(1, d["games"])
     lines = [
@@ -463,15 +496,6 @@ def profile(a):
         n = max(1, t["games"])
         lines.append((VILLAGES[i], f"{t['games']} игр   {t['wins'] / n:.0%}   {t['earned'] / n:.1f} ОЗ"))
     rows(u, lines, 254, 53)
-    for i, (name, act) in enumerate(
-        [
-            ("История", "history"),
-            ("Статистика", "stats"),
-            ("Изменить профиль", "edit"),
-            ("Выйти из аккаунта", "logout"),
-        ]
-    ):
-        u.button(name, (560 + i % 2 * 380, 620 + i // 2 * 66, 363, 54), act, "red" if i == 0 else "plain")
 
 
 class CounterView(dict):
@@ -577,7 +601,7 @@ def ranking(a):
         u.text(p["rated"], 1032, y, 20)
         u.text(f"{p['wins'] / p['rated']:.0%}", 1233, y, 20)
         u.hit(r, ("public", p))
-    if not a.ranks:
+    if not a.ranks and a.loading != "ranks":
         u.text("Здесь появятся игроки с 5 рейтинговыми матчами", 720, 422, 24)
     u.button("‹", (554, 722, 78, 50), ("page", -1), enabled=a.page > 0, size=29)
     u.text(a.page + 1, 720, 747, 22, GOLD, True)

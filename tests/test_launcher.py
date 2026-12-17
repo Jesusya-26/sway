@@ -232,7 +232,7 @@ def test_game_handoff(monkeypatch):
     app.net = Mock()
     try:
         app.receive("restore", {"avatar": "shu", "nickname": "Test"})
-        app.net.request.assert_called_with("room", "/rooms/ABC123", {})
+        app.net.request.assert_called_with("room", "/rooms/ABC123", {}, ticket=app.ticket)
         app.receive("room", {"code": "ABC123"})
         app.net.open.assert_called_once_with("ABC123")
         assert app.scene == "lobby"

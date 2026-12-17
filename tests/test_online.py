@@ -82,6 +82,11 @@ def test_transaction_and_ranking(store):
     assert save() == {}
     store.edit(ids[0], "Каге", "akemi")
     p = store.profile(ids[0], "ranked")
+    full = store.profile(ids[0])
+    for mode in ("ranked", "friendly"):
+        separate = store.profile(ids[0], mode)
+        assert full["modes"][mode] == {k: separate[k] for k in ("statistics", "villages", "history")}
+    assert "modes" not in p and "modes" not in store.profile(ids[0], offset=20)
     assert len(p["history"]) == p["rated"] == p["statistics"]["record"] == 5
     assert p["villages"][0]["wins"] == p["statistics"]["councils"] == 5
     assert store.profile(ids[0], "friendly")["statistics"]["games"] == 1

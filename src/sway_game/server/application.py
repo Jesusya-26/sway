@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from time import monotonic
 from typing import Literal
 
@@ -64,7 +65,16 @@ def create_app(store=None, auth=None):
         auth = BotAuth(secret, os.environ["SHBOT_NAME"])
     matches = MatchService(store)
     sessions = Sessions(store, auth)
-    app = FastAPI(lifespan=matches.lifespan, openapi_url=None, docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            async with matches.lifespan(app):
+                yield
+        finally:
+            await auth.close()
+
+    app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
     app.state.rooms = matches.rooms
     online: dict[int, tuple[float, dict]] = {}
 

@@ -11,12 +11,15 @@ from urllib.parse import urlparse
 
 import httpx
 import keyring
-from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, WebSocketException
 
 from sway_game import PHOTO_BYTES, PROTOCOL
 
 log = logging.getLogger(__name__)
+
+# A healthy room sends a snapshot at least once per second, even in the lobby.
+SNAPSHOT_TIMEOUT = 8
 
 
 class Network:
@@ -48,11 +51,14 @@ class Network:
         self.generation = 0
         self.inbox: SimpleQueue[tuple[str, dict | str]] = SimpleQueue()
         self.loop = asyncio.new_event_loop()
-        self.ws = None
+        self._client: httpx.AsyncClient | None = None
+        self.ws: ClientConnection | None = None
         self.socket_task = None
+        self.leaving = False
         self.token = ""
         self.portraits: dict[str, bool] = {}
         self.fetches: set[asyncio.Task] = set()
+        self.portrait_slots = asyncio.Semaphore(4)
         self.service = "SWAY REMASTERED " + self.url
         self.thread = threading.Thread(target=self.worker, daemon=True)
         self.thread.start()
@@ -65,8 +71,19 @@ class Network:
         for t in tasks:
             t.cancel()
         self.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+        if self._client is not None:
+            self.loop.run_until_complete(self._client.aclose())
         self.loop.run_until_complete(self.loop.shutdown_asyncgens())
         self.loop.close()
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        """Share connections and TLS setup between requests on this worker only."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=10, trust_env=False, limits=httpx.Limits(keepalive_expiry=40)
+            )
+        return self._client
 
     def close(self):
         """Request a thread-safe loop stop and bound the time the desktop waits for shutdown."""
@@ -89,7 +106,7 @@ class Network:
             if action == "save":
                 self.inbox.put(("error", "Сессия доступна до закрытия игры"))
 
-    def put(self, task):
+    def put(self, task, ticket=None):
         """Schedule a coroutine from the UI thread and report background failures without secrets."""
         fut = asyncio.run_coroutine_threadsafe(task, self.loop)
 
@@ -97,15 +114,22 @@ class Network:
             """Forward unexpected failures to the inbox while ignoring intentional task cancellation."""
             if not f.cancelled() and f.exception():
                 log.error("Network job failed: %s", type(f.exception()).__name__)
-                self.inbox.put(("error", "Не удалось выполнить запрос"))
+                self.reply("error", "Не удалось выполнить запрос", ticket)
 
         fut.add_done_callback(done)
 
-    def request(self, name, path, body=None, method=None):
+    def reply(self, name, data, ticket):
+        """Route scoped desktop replies separately from background and launcher events."""
+        if ticket is None:
+            self.inbox.put((name, data))
+        else:
+            self.inbox.put(("response", dict(ticket=ticket, result=data)))
+
+    def request(self, name, path, body=None, method=None, *, ticket=None):
         """Queue a named HTTP operation bound to the current account generation."""
         if name in ("logout", "device"):
             self.generation += 1
-        self.put(self.http(name, path, body, method, self.generation))
+        self.put(self.http(name, path, body, method, self.generation, ticket), ticket)
 
     def cancel_login(self) -> None:
         """Discard device and poll responses still in flight when leaving the login screen."""
@@ -120,60 +144,66 @@ class Network:
             self.socket_task.cancel()
         self.inbox.put(("logout", {}))
 
-    async def http(self, name, path, body, method, generation):
+    async def http(self, name, path, body, method, generation, ticket):
         """Send a request, reconcile authentication changes and post a sanitized result.
 
         Ignore stale responses after login cancellation or logout. A failed remote logout is
         reported separately because the local session has already been cleared.
         """
         try:
-            if generation != self.generation and name != "logout":
+            if generation != self.generation and name not in ("logout", "preview"):
                 return
             if name == "restore":
                 self.credential("load")
                 if not self.token:
                     return
-            headers = {"Authorization": "Bearer " + self.token} if self.token else {}
+            headers = {"Authorization": "Bearer " + self.token} if self.token and name != "preview" else {}
             if name == "logout":
                 self.forget()
-            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                resp = await client.request(
+            async with asyncio.timeout(12):
+                resp = await self.client.request(
                     method or ("GET" if body is None else "POST"),
                     self.url + path,
                     json=body,
                     headers=headers,
                 )
-                if name == "logout":
-                    resp.raise_for_status()
-                    return
-                if generation != self.generation:
-                    return
-                if name == "heartbeat":
-                    return
-                if resp.status_code in (401, 403) and self.token:
-                    self.forget()
-                data = resp.json()
-                if not isinstance(data, dict):
-                    raise ValueError("Invalid response")
-                if not resp.is_success:
-                    msg = data.get("detail")
-                    self.inbox.put(("error", msg if isinstance(msg, str) else "Проверьте введённые данные"))
-                    return
+            if name == "logout":
+                resp.raise_for_status()
+                return
+            if (generation != self.generation and name != "preview") or name == "heartbeat":
+                return
+            if resp.status_code in (401, 403) and headers:
+                self.forget()
+                ticket = None
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("Invalid response")
+            if not resp.is_success:
+                msg = data.get("detail")
+                self.reply("error", msg if isinstance(msg, str) else "Проверьте введённые данные", ticket)
+                return
+            if name in ("preview", "ranks") and not isinstance(data.get("rows"), list):
+                raise ValueError("Invalid ranking")
             if name == "token" and data.get("token"):
                 token = data.pop("token")
                 if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
                     raise ValueError("Invalid session")
                 self.token = token
                 self.credential("save")
-            self.inbox.put((name, data))
-            self.fetch_portraits(data)
-        except (httpx.HTTPError, ValueError):
+            self.reply(name, data, ticket)
+            if name != "preview":
+                self.fetch_portraits(data)
+        except (httpx.HTTPError, ValueError, TimeoutError):
             if name == "heartbeat":
                 return
             if name == "logout":
                 self.inbox.put(("error", "Выполнен локальный выход. Сервер не подтвердил отзыв сессии."))
-            elif generation == self.generation:
-                self.inbox.put(("error", "Сервер SWAY недоступен. Проверьте адрес и сеть."))
+            elif generation == self.generation or name == "preview":
+                self.reply("error", "Сервер SWAY недоступен. Проверьте адрес и сеть.", ticket)
+
+    def load_portraits(self, rows):
+        """Defer downloading the leaderboard's images until its rows are visible."""
+        self.loop.call_soon_threadsafe(self.fetch_portraits, {"rows": rows})
 
     def fetch_portraits(self, data):
         """Fetch public images asynchronously, without delaying profile or lobby updates."""
@@ -196,14 +226,16 @@ class Network:
 
     async def _portrait(self, key):
         try:
-            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                async with client.stream("GET", self.url + "/avatars/" + key) as response:
-                    response.raise_for_status()
-                    pixels = bytearray()
-                    async for block in response.aiter_raw(16384):
-                        pixels.extend(block)
-                        if len(pixels) > PHOTO_BYTES:
-                            raise ValueError
+            async with (
+                self.portrait_slots,
+                self.client.stream("GET", self.url + "/avatars/" + key) as response,
+            ):
+                response.raise_for_status()
+                pixels = bytearray()
+                async for block in response.aiter_raw(16384):
+                    pixels.extend(block)
+                    if len(pixels) > PHOTO_BYTES:
+                        raise ValueError
             if len(pixels) != PHOTO_BYTES or hashlib.sha256(pixels).hexdigest() != key[4:]:
                 raise ValueError
             self.inbox.put(("portrait", dict(key=key, pixels=bytes(pixels))))
@@ -217,24 +249,44 @@ class Network:
             """Cancel any previous listener before assigning ownership of the new connection."""
             if self.socket_task:
                 self.socket_task.cancel()
+            self.ws = None
+            self.leaving = False
             self.socket_task = asyncio.create_task(self.listen(code))
 
         self.loop.call_soon_threadsafe(start)
 
     def disconnect(self):
         """Schedule cancellation of the active socket while keeping HTTP available."""
-        if self.socket_task:
-            self.loop.call_soon_threadsafe(self.socket_task.cancel)
+
+        def stop():
+            if self.socket_task:
+                self.socket_task.cancel()
+            self.ws = None
+
+        self.loop.call_soon_threadsafe(stop)
 
     def send(self, data):
         """Schedule one socket message without retaining it for automatic replay."""
+        conn = self.ws
+        owner = self.socket_task
 
         async def submit():
-            """Send only through a live connection or notify the UI that a reconnect is pending."""
-            if self.ws:
-                await self.ws.send(json.dumps(data))
-            else:
-                self.inbox.put(("error", "Соединение восстанавливается"))
+            """Never send a queued action on a replacement connection."""
+            if owner is not self.socket_task:
+                return
+            if conn is None or self.ws is not conn:
+                if data["type"] == "leave" and owner:
+                    owner.cancel()
+                return
+            # The server closes normally after releasing the seat. Don't race
+            # its close frame or reconnect to a room we just left.
+            if data["type"] == "leave":
+                self.leaving = True
+            try:
+                await conn.send(json.dumps(data))
+            except ConnectionClosed:
+                # The listener owns reconnection and will publish the new snapshot.
+                return
 
         self.put(submit())
 
@@ -245,6 +297,7 @@ class Network:
         listener may clear the shared connection reference during teardown.
         """
         uri = self.url.replace("http", "ws", 1) + "/play/" + code
+        retry_delay = 0.5
         while True:
             try:
                 async with connect(
@@ -257,14 +310,24 @@ class Network:
                     close_timeout=2,
                     proxy=None,
                 ) as conn:
-                    self.ws = conn
                     await conn.send(json.dumps(dict(token=self.token, protocol=PROTOCOL)))
-                    async for msg in conn:
+                    while True:
+                        async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+                            msg = await conn.recv()
                         packet = json.loads(msg)
+                        if (
+                            not isinstance(packet, dict)
+                            or packet.get("code") != code
+                            or packet.get("type") != "state"
+                        ):
+                            raise ValueError("Invalid room snapshot")
+                        self.ws = conn
+                        retry_delay = 0.5
                         self.inbox.put(("state", packet))
                         self.fetch_portraits(packet)
-                    self.inbox.put(("left", {}))
-                    return
+            except ConnectionClosedOK:
+                self.inbox.put(("left", {}))
+                return
             except ConnectionClosed as e:
                 if e.rcvd and e.rcvd.code in (4003, 4004):
                     self.inbox.put(("left", {}))
@@ -275,5 +338,9 @@ class Network:
             finally:
                 if self.socket_task == asyncio.current_task():
                     self.ws = None
+            if self.leaving:
+                self.inbox.put(("left", {}))
+                return
             self.inbox.put(("offline", {}))
-            await asyncio.sleep(2)
+            await asyncio.sleep(retry_delay)
+            retry_delay = 2

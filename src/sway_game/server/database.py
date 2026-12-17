@@ -94,11 +94,15 @@ class Store:
     def player(self, uid):
         """Read a player's public fields and rating summary, including optional rank movement."""
         with self.connection() as db:
-            return db.execute(
-                """SELECT p.nickname,p.avatar,p.bio,p.rating,p.peak,p.rated,p.wins,l.position,
+            return self._player(db, uid)
+
+    @staticmethod
+    def _player(db, uid):
+        return db.execute(
+            """SELECT p.nickname,p.avatar,p.bio,p.rating,p.peak,p.rated,p.wins,l.position,
                 p.last_rank-l.position AS movement FROM players p LEFT JOIN leaderboard l ON l.id=p.id WHERE p.id=%s""",
-                (uid,),
-            ).fetchone()
+            (uid,),
+        ).fetchone()
 
     def ranks(self, search="", offset=0):
         """Return up to twenty ranked players whose folded nickname contains the literal search."""
@@ -115,8 +119,8 @@ class Store:
         Exclude unscored results, apply the mode filter before aggregation and walk the history
         chronologically to compute win streaks.
         """
-        profile = self.player(uid)
         with self.connection() as db:
+            profile = self._player(db, uid)
             rows = db.execute(
                 """SELECT m.finished,m.ranked,m.rounds,m.reason,m.duration,m.weight,p.village,
                 p.points,q.points AS rival_points,p.stats,p.result,r.nickname AS rival,h.delta FROM match_participants p
@@ -126,6 +130,17 @@ class Store:
                 ORDER BY m.finished DESC""",
                 (uid, mode, mode == "ranked"),
             ).fetchall()
+        result = dict(**profile, mode=mode, offset=offset, **self._summary(rows, offset))
+        if mode == "all" and offset == 0:
+            # Reuse the initial history query for both tabs, preserving newest-first order.
+            result["modes"] = {
+                mode_name: self._summary([row for row in rows if row["ranked"] == ranked], 0)
+                for mode_name, ranked in (("ranked", True), ("friendly", False))
+            }
+        return result
+
+    @staticmethod
+    def _summary(rows, offset):
         stats: Counter[str] = Counter()
         villages: list[Counter[str]] = [Counter(), Counter()]
         for row in reversed(rows):
@@ -146,12 +161,9 @@ class Store:
             stats["record"] = max(stats["record"], stats["streak"])
             villages[row["village"]].update(games=1, wins=won, earned=row["stats"].get("earned", 0))
         return dict(
-            **profile,
             statistics=dict(stats),
             villages=list(map(dict, villages)),
             history=rows[offset : offset + 20],
-            mode=mode,
-            offset=offset,
         )
 
     def finish(self, mid, ids, ranked, state, duration):

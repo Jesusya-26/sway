@@ -30,6 +30,13 @@ class BotAuth:
         self.secret = secret
         self.bot = bot
         self.pending: dict[str, Login] = {}
+        self.client = httpx.AsyncClient(
+            timeout=5, trust_env=False, limits=httpx.Limits(keepalive_expiry=40)
+        )
+
+    async def close(self):
+        """Release the status service connection pool when the server shuts down."""
+        await self.client.aclose()
 
     def link(self, payload):
         """Encode an already generated login or invitation payload as a Telegram start link."""
@@ -79,15 +86,14 @@ class BotAuth:
         verification succeeds.
         """
         try:
-            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
-                response = await client.post(
-                    os.environ["SHBOT_API"].rstrip("/") + "/internal/sway/status",
-                    json={"user_id": uid},
-                    headers={"X-Sway-Key": self.secret},
-                )
-                response.raise_for_status()
-                data = response.json()
-                if not isinstance(data, dict) or data.get("active") is not True:
-                    raise HTTPException(403, "Аккаунт ШBot недоступен")
+            response = await self.client.post(
+                os.environ["SHBOT_API"].rstrip("/") + "/internal/sway/status",
+                json={"user_id": uid},
+                headers={"X-Sway-Key": self.secret},
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("active") is not True:
+                raise HTTPException(403, "Аккаунт ШBot недоступен")
         except (httpx.HTTPError, ValueError, KeyError) as e:
             raise HTTPException(503, "ШBot временно недоступен") from e

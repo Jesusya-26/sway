@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -16,16 +17,28 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame as pg
 import pygame_gui as gui
 
-from sway_game.client import battle, scenes
+from sway_game.client import battle, resources, scenes
 from sway_game.client.animations import Playback
 from sway_game.client.audio import Audio
-from sway_game.client.network import Network
+from sway_game.client.network import SNAPSHOT_TIMEOUT, Network
 from sway_game.client.resources import ASSETS, HOME, image, register_photo, release, save, settings
 from sway_game.client.transitions import Transition
 from sway_game.client.ui import GOLD, SIZE, Canvas
 from sway_game.core.engine import GameEngine
 from sway_game.core.models import IllegalAction
 from sway_game.protocol import parse_command, view
+
+CACHE_SECONDS = 30
+REQUEST_LABELS = {
+    "filter": "Загружаем статистику…",
+    "history": "Загружаем историю…",
+    "ranks": "Загружаем рейтинг…",
+    "lookup": "Проверяем комнаты…",
+    "room": "Входим в комнату…",
+    "profile": "Обновляем профиль…",
+    "device": "Получаем код…",
+    "token": "Проверяем вход…",
+}
 
 
 class Application:
@@ -51,6 +64,7 @@ class Application:
         self.manager = gui.UIManager(self.ui.dest.size, theme_path=str(ASSETS / "entry.json"))
         self.entry = None
         self.running = True
+        self.loader: ThreadPoolExecutor | None = None
         self.opts = settings()
         self.audio = Audio(self.opts)
         self.net = None
@@ -59,7 +73,16 @@ class Application:
         self.next_presence = 0.0
         self.launch_room = os.getenv("SWAY_ROOM", "")
         self.profile = {}
+        self.profiles: dict[str, tuple[float, dict]] = {}
+        self.ticket = 0
+        self.loading = ""
+        self.request_started = 0.0
+        self.filter_mode = ""
+        self.request_page = 0
         self.ranks = []
+        self.ranking_cache: list[dict] | None = None
+        self.ranking_time = 0.0
+        self.prefetching = False
         self.rooms = {}
         self.public = {}
         self.avatar = "shu"
@@ -81,12 +104,26 @@ class Application:
             self.net.close()
         self.net = None
         self.profile = {}
+        self.profiles.clear()
+        self.ranking_cache = None
+        self.prefetching = False
+        self.loading = ""
         try:
             self.net = Network(self.opts["server"])
         except ValueError as exc:
             self.notice(str(exc))
         if self.net:
             self.net.request("restore", "/profile")
+            if not self.launch_room:
+                self.prefetch_ranks()
+
+    def preload_menu(self):
+        """Decode menu landscapes and starter portraits after presenting the first frame."""
+        self.loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="menu")
+        for key in ("bridge", "canopy", "mesa", "quarry", "mount"):
+            self.loader.submit(resources.background, key, self.ui.dest.size, False)
+        for sheet in range(4):
+            self.loader.submit(resources.sheet_image, sheet)
 
     def reset_match(self):
         """Drop selections, playback and snapshots while keeping the signed-in profile and settings."""
@@ -106,6 +143,8 @@ class Application:
         self.result_age = 0.0
         self.warning = 121
         self.waiting = False
+        self.sent_at = 0.0
+        self.lobby_action = ""
         self.origin = "home"
         self.modal = ""
         self.selected = 0
@@ -143,6 +182,7 @@ class Application:
             if self.net:
                 self.net.cancel_login()
         self.scene = scene
+        self.loading = ""
         self.ui.targets.clear()
         self.page = 0
         if self.entry:
@@ -194,15 +234,44 @@ class Application:
         """Return the active field contents or an empty string on scenes without text input."""
         return self.entry.get_text() if self.entry is not None else ""
 
-    def request(self, *args):
-        """Schedule an HTTP operation or prompt for a server address when no worker exists."""
-        if self.net:
-            self.net.request(*args)
-        else:
+    def request(self, name, *args):
+        """Keep only the latest foreground request relevant to the current screen."""
+        if not self.net:
             self.notice("Укажите адрес сервера в настройках")
+            return
+        if name not in REQUEST_LABELS:
+            self.net.request(name, *args)
+            return
+        if self.loading == "room" or self.loading == name and name in ("lookup", "profile", "token"):
+            return
+        self.ticket += 1
+        self.loading = name
+        self.request_started = time.monotonic()
+        self.net.request(name, *args, ticket=self.ticket)
+
+    def network_status(self) -> str:
+        """Keep delayed operations visible without interrupting navigation or play."""
+        now = time.monotonic()
+        if self.await_room:
+            if self.offline:
+                return "Нет связи. Восстанавливаем соединение…"
+            if now - self.last_sync >= 2.5:
+                return "Сервер долго не отвечает. Проверьте соединение."
+            if not self.room.get("members"):
+                return "Подключаемся к комнате…"
+            if self.waiting or self.lobby_action:
+                if now - self.sent_at >= 1.5:
+                    return "Задержка сети. Ждём подтверждения сервера…"
+                if self.lobby_action or now - self.sent_at >= 0.25:
+                    return "Ждём подтверждения…"
+        if self.loading:
+            if now - self.request_started >= 2:
+                return "Сервер отвечает медленно. Проверьте соединение."
+            return REQUEST_LABELS[self.loading]
+        return ""
 
     def leave(self):
-        """Exit the current room, discard local match state and refresh account statistics."""
+        """Exit the room and discard match state. Saved results trigger their own refresh."""
         if self.room and self.net:
             if self.offline or not self.room["members"]:
                 self.transport.disconnect()
@@ -210,8 +279,6 @@ class Application:
                 self.transport.send({"type": "leave"})
         self.reset_match()
         self.go("home")
-        if self.profile:
-            self.request("refresh", "/profile")
 
     def reset_pointer(self):
         """Cancel drag tracking and the selected move without changing the game state."""
@@ -356,14 +423,25 @@ class Application:
         A changed match ID starts a fresh playback cursor. On reconnect, accept the latest
         revision without replaying older effects or retrying pending commands.
         """
-        if not self.await_room:
+        if not self.await_room or data.get("code") != self.room.get("code"):
             return
         new = data["match"] != self.room.get("match")
         saved_now = data.get("saved") and not self.room.get("saved")
         if data.get("paused") or data.get("error"):
             self.reset_pointer()
         self.room = data
+        if (
+            self.offline
+            or new
+            or data.get("error")
+            or self.lobby_action == "ready"
+            and any(m["me"] and m["ready"] == self.vote for m in data["members"])
+        ):
+            self.lobby_action = ""
         if saved_now:
+            self.profiles.clear()
+            self.ranking_cache = None
+            self.prefetching = False
             self.request("refresh", "/profile")
         if data.get("error"):
             self.waiting = False
@@ -394,11 +472,33 @@ class Application:
 
     def receive(self, name, data):
         """Route one worker result to the active scene without blocking the rendering loop."""
+        if name == "response":
+            if data["ticket"] == 0:
+                if not self.prefetching:
+                    return
+                self.prefetching = False
+                result = data["result"]
+                if isinstance(result, dict):
+                    self.ranking_cache = result["rows"]
+                    self.ranking_time = time.monotonic()
+                if self.loading == "ranks" and not self.search and self.page < 2:
+                    self.loading = ""
+                    if isinstance(result, str):
+                        self.notice(result)
+                    else:
+                        self.fetch_ranks()
+                return
+            if not self.loading or self.ticket != data["ticket"]:
+                return
+            name, self.loading = self.loading, ""
+            data = data["result"]
+            if isinstance(data, str):
+                self.notice(data)
+                return
         if name == "portrait":
             register_photo(data["key"], data["pixels"])
         elif name == "error":
             self.notice(data)
-            self.waiting = False
         elif name == "offline" and self.await_room:
             self.reset_pointer()
             self.offline = True
@@ -410,14 +510,34 @@ class Application:
                 self.go("home")
         elif name == "logout":
             self.profile = {}
+            self.profiles.clear()
             self.rooms = {}
             if self.await_room:
                 self.reset_match()
             if not self.game:
                 self.go("home")
         elif name in ("refresh", "restore", "profile", "filter", "history"):
+            if name in ("restore", "profile"):
+                self.profiles.clear()
+            if name == "profile":
+                self.ranking_cache = None
+            if not data.get("offset"):
+                now = time.monotonic()
+                modes = data.pop("modes", {})
+                self.profiles[data.get("mode", "all")] = now, data
+                for mode, summary in modes.items():
+                    self.profiles[mode] = now, {**data, **summary, "mode": mode}
+            if name == "refresh" and self.scene in ("history", "profile", "stats", "editor"):
+                if (
+                    self.profile.get("mode") != "all"
+                    or self.profile.get("offset")
+                    or self.scene == "editor"
+                ):
+                    return
             self.profile = data
             self.avatar = data["avatar"]
+            if name == "history":
+                self.page = self.request_page
             if self.game or self.await_room:
                 return
             if not data.get("nickname") and self.scene not in ("settings", "catalog", "rules"):
@@ -443,11 +563,15 @@ class Application:
                 self.entry = None
         elif name == "room" and self.scene == "online" and not self.await_room:
             self.await_room = True
+            self.last_sync = time.monotonic()
             self.go("lobby")
             self.room = {"code": data["code"], "host": False, "members": []}
             self.transport.open(data["code"])
         elif name == "ranks":
             self.ranks = data["rows"]
+            if not self.search and self.page < 2:
+                self.ranking_cache = self.ranks
+                self.ranking_time = time.monotonic()
 
     def submit(self):
         """Commit the confirmed intent locally or send it once against the last server revision.
@@ -455,7 +579,7 @@ class Application:
         Network play waits for an acknowledgement or a new snapshot before accepting further
         actions. The desktop never predicts damage or assigns a result.
         """
-        if self.waiting:
+        if self.waiting or self.offline or self.room.get("paused"):
             return
         cmd = self.confirm
         self.cancel()
@@ -467,6 +591,7 @@ class Application:
             self.sync_local()
         else:
             self.waiting = True
+            self.sent_at = time.monotonic()
             self.transport.send(
                 dict(
                     type="command",
@@ -526,6 +651,10 @@ class Application:
             "edit",
             "avatar",
             "login",
+            "profile",
+            "stats",
+            "history",
+            "filter",
             "point",
             "journal",
             "reserve",
@@ -564,11 +693,17 @@ class Application:
             self.go("details")
         elif act == "page":
             previous = self.page
-            self.page = max(0, self.page + val)
+            page = max(0, previous + val)
+            if self.scene == "history" and page // 4 != previous // 4:
+                if self.loading != "history":
+                    self.request_page = page
+                    self.filter(self.profile["mode"], "history", page // 4 * 20)
+                return True
+            if self.loading == "history":
+                self.loading = ""
+            self.page = page
             if self.scene == "ranking" and self.page // 2 != previous // 2:
                 self.fetch_ranks()
-            if self.scene == "history" and self.page // 4 != previous // 4:
-                self.filter(self.profile["mode"], "history", self.page // 4 * 20)
         elif act == "related" and not self.game:
             self.audio.stop_voice()
             self.related.append(self.info_key)
@@ -614,7 +749,7 @@ class Application:
             if self.engine:
                 self.start_local(1 - self.game["first"])
             else:
-                self.transport.send({"type": "ready", "ranked": self.room["ranked"]})
+                self.send_lobby("ready", self.room["ranked"])
         elif act == "reserve":
             self.page = 0
             self.modal = "reserve"
@@ -708,7 +843,9 @@ class Application:
         elif act == "logout":
             self.request("logout", "/logout", {})
         elif act == "profile":
-            self.request("profile", "/profile")
+            self.go("profile" if self.profile.get("nickname") else "editor")
+            if self.scene == "profile":
+                self.filter("all")
         elif act == "edit":
             self.go("editor")
         elif act == "avatar":
@@ -724,7 +861,10 @@ class Application:
             self.filter(val)
         elif act == "history":
             self.go("history")
-            self.filter(self.profile["mode"], "history")
+            if self.profile.get("offset"):
+                self.page = self.profile["offset"] // 5
+                self.request_page = 0
+                self.filter(self.profile["mode"], "history")
         elif act == "ranking":
             self.go("ranking")
             self.fetch_ranks()
@@ -767,19 +907,57 @@ class Application:
             except pg.error:
                 self.notice("Буфер обмена недоступен. Используйте код комнаты.")
         elif act == "ready":
-            self.transport.send(dict(type="ready", ranked=val))
+            self.send_lobby("ready", val)
         elif act == "start":
-            self.transport.send(dict(type="start"))
+            self.send_lobby("start")
         else:
             return False
         return True
 
+    def send_lobby(self, action, ranked=None):
+        """Wait for the room to reflect a vote or start before sending another one."""
+        if self.offline or self.lobby_action or not self.room.get("members"):
+            return
+        self.sent_at = time.monotonic()
+        self.lobby_action = action
+        self.vote = ranked
+        self.transport.send(dict(type=action, ranked=ranked) if action == "ready" else dict(type=action))
+
     def filter(self, mode, name="filter", offset=0):
         """Request a history page and aggregate statistics for the selected match mode."""
+        if self.loading == "filter" and self.filter_mode == mode:
+            return
+        self.filter_mode = mode
+        cached = self.profiles.get(mode)
+        if not offset and cached:
+            self.loading = ""
+            self.profile = cached[1]
+            if name == "history":
+                self.page = self.request_page
+            if time.monotonic() - cached[0] < CACHE_SECONDS:
+                return
         self.request(name, f"/profile?mode={mode}&offset={offset}")
 
+    def prefetch_ranks(self):
+        """Warm the public first page once per server, independently of login."""
+        self.prefetching = True
+        self.transport.request("preview", "/ranking", ticket=0)
+
     def fetch_ranks(self):
-        """Fetch the twenty-row server page containing the current ten-row leaderboard page."""
+        """Show the first twenty cached rows while an expired page is refreshed."""
+        self.ranks = []
+        if not self.search and self.page < 2:
+            self.loading = ""
+            if self.prefetching:
+                self.ticket += 1
+                self.loading = "ranks"
+                self.request_started = time.monotonic()
+                return
+            if self.ranking_cache is not None:
+                self.ranks = self.ranking_cache
+                self.transport.load_portraits(self.ranks)
+                if time.monotonic() - self.ranking_time < CACHE_SECONDS:
+                    return
         self.request("ranks", f"/ranking?q={quote(self.search)}&offset={self.page // 2 * 20}")
 
     def update(self, dt):
@@ -788,10 +966,20 @@ class Application:
         Online time is interpolated for display only. In local games the engine decides when a
         turn expires, including during timed device handoff.
         """
-        now = time.monotonic()
         if self.net:
             while not self.net.inbox.empty():
                 self.receive(*self.net.inbox.get())
+        # A snapshot sets last_sync during receive. Interpolate only after that timestamp.
+        now = time.monotonic()
+        if self.net:
+            if (
+                self.await_room
+                and not self.offline
+                and (self.waiting or self.lobby_action)
+                and now - self.sent_at >= SNAPSHOT_TIMEOUT
+            ):
+                self.receive("offline", {})
+                self.net.open(self.room["code"])
             if self.profile and self.opts.get("show_online", True) and now >= self.next_presence:
                 self.next_presence = now + 25
                 self.net.request("heartbeat", "/presence", {})
@@ -799,7 +987,7 @@ class Application:
             self.device = {}
             self.notice("Срок действия кода истёк")
         if self.scene == "login" and self.device and now >= self.next_poll:
-            self.next_poll = now + 5
+            self.next_poll = now + 2
             self.request("token", "/device/token", {k: self.device[k] for k in ("code", "poll")})
         if self.game and not self.game["reason"]:
             if self.engine:
@@ -808,7 +996,7 @@ class Application:
                     self.duration += now - self.last_tick
                     self.sync_local()
                 self.last_tick = now
-            elif not self.room.get("paused") and self.game["remaining"] is not None:
+            elif not self.offline and not self.room.get("paused") and self.game["remaining"] is not None:
                 self.game["remaining"] = (
                     max(0, self.room["game"]["remaining"] - (now - self.last_sync))
                     if self.game is not self.room["game"]
@@ -875,8 +1063,14 @@ class Application:
                     u.targets.clear()
                 if not self.game["reason"] and (self.offline or self.room.get("paused")):
                     u.dim(196)
-                    u.title("Восстановление связи", 720, 366, 40, "center")
-                    if self.room.get("paused"):
+                    u.title(
+                        "Восстановление связи" if self.offline else "Соперник потерял связь",
+                        720,
+                        366,
+                        40,
+                        "center",
+                    )
+                    if not self.offline and self.room.get("paused"):
                         u.text(
                             f"Осталось {math.ceil(self.room['paused'][0]['remaining'])} с",
                             720,
@@ -886,15 +1080,17 @@ class Application:
                         )
         if self.entry:
             self.manager.draw_ui(u.surface)
-        if time.monotonic() < self.until and not self.handoff and not self.playback.queue:
+        status = self.network_status()
+        message = self.message if time.monotonic() < self.until else status
+        if message and not self.handoff and (not self.playback.queue or status):
             if self.scene in ("board", "point") and not self.modal:
                 # Reserve the space above the portraits for alerts. Keep the clock visible.
-                y = 131 if self.scene == "board" else 749
-                u.panel((379, y - 22, 682, 44))
-                u.text(self.message, 720, y, 19, GOLD, True, width=648)
+                y, height = (131, 44) if self.scene == "board" else (751, 76)
+                u.panel((379, y - height // 2, 682, height))
+                u.text(message, 720, y, 19, GOLD, True, width=648)
             else:
-                u.panel((350, 81, 740, 58))
-                u.text(self.message, 720, 110, 19, GOLD, True, width=708)
+                u.panel((370, 88, 700, 36))
+                u.text(message, 720, 106, 18, GOLD, True, width=672)
         self.window.fill(NIGHT_COLOR)
         self.window.blit(u.surface, u.dest)
 
@@ -951,6 +1147,8 @@ class Application:
         if self.entry:
             self.manager.process_events(e)
         if e.type == pg.KEYDOWN:
+            if self.game and not self.game["reason"] and (self.offline or self.room.get("paused")):
+                return
             if self.handoff:
                 if e.key == pg.K_RETURN:
                     self.action("reveal")
@@ -995,9 +1193,13 @@ class Application:
                 self.event(e)
             self.draw(dt)
             pg.display.flip()
+            if self.loader is None:
+                self.preload_menu()
 
     def close(self):
         """Stop network and audio workers and invalidate display resources before SDL shutdown."""
+        if self.loader:
+            self.loader.shutdown(cancel_futures=True)
         if self.net:
             self.net.close()
         self.audio.close()

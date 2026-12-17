@@ -228,7 +228,7 @@ class Canvas:
         x, y, w, h = b
         self.rect(b, INK, FAINT)
         self.line(x + 2, y + 1, x + w - 2, y + 1, BRASS)
-        self.rect((x + 1, y + 1, 5, 50), RED)
+        self.rect((x + 1, y + 1, 5, min(50, h - 2)), RED)
 
     def hit(self, b, action):
         """Register a logical hit rectangle and its action in the current frame's draw order."""
@@ -247,8 +247,8 @@ class Canvas:
         x, y, w, h = b
         hover = enabled and self.hot(b)
         fg = IVORY if enabled else "#AB9792"
-        if style == "ink" and enabled:
-            self.stroke(b, RED if hover else RUBY)
+        if style == "ink":
+            self.stroke(b, (RED if hover else RUBY) if enabled else WINE)
         elif style == "link":
             fg = GOLD if hover else fg
             if hover:
