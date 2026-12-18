@@ -95,6 +95,9 @@ def hand(a, selected, returning):
     u, g = a.ui, a.game
     u.fade((0, 695, 1440, 115), 190, reverse=True)
     if a.pending:
+        stay = next((cmd for cmd in a.pending if cmd["action"] == "owl" and cmd["point"] == a.point), None)
+        if stay:
+            u.button("Остаться  ·  +2 скорости", (62, 719, 330, 54), ("confirm", stay), "gold")
         brush(u, 720, 746, 428, 68)
         u.text("Выберите подсвеченную точку", 720, 746, 23, IVORY, True)
         u.button("Отмена", (1126, 719, 255, 54), "cancel")

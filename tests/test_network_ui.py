@@ -174,6 +174,114 @@ def test_latest_filter_wins(desktop):
     assert a.profile["mode"] == "friendly" and a.net.request.call_count == 2
 
 
+def test_full_ability_text_fits_folio(desktop, monkeypatch):
+    """The last line of a long description must stay above the synergy divider."""
+    from sway_game.content import CARDS
+
+    a = desktop
+    rows = []
+    original = a.ui.text
+
+    def capture(label, x, y, *args, **kwargs):
+        rect = original(label, x, y, *args, **kwargs)
+        if x == 550 and 535 <= y < 690:
+            rows.append((label, rect.bottom))
+        return rect
+
+    monkeypatch.setattr(a.ui, "text", capture)
+    a.action(("info", "akito"))
+    a.draw(0.016)
+    assert " ".join(row[0] for row in rows) == CARDS["akito"].description
+    assert rows[-1][1] < a.ui.px(641)
+
+
+def test_owl_stay_button(desktop):
+    """Confirm the bonus using the dedicated button without moving the target."""
+    a = desktop
+    a.start_local(0)
+    s = a.engine.state
+    s.players[0].turns = 1
+    owl = s.spawn("akito", 0, 4)
+    ally = s.cards[1]
+    ally.point = 4
+    pace = ally.pace
+    s.revision += 1
+    a.sync_local()
+    for action in [("point", 4), ("select", owl.id), ("option", "owl"), ("target", 1)]:
+        a.action(action)
+    a.draw(0.016)
+    a.action(a.ui.action_at((200, 746)))
+    assert a.modal == "confirm" and a.confirm["point"] == 4
+    a.draw(0.016)
+    a.action("submit")
+    assert ally.point == 4 and ally.pace == pace + 2
+
+
+def test_auto_join_from_menu(desktop):
+    """A bot invitation should enter the room once without stealing an existing seat."""
+    a = desktop
+    a.next_presence = float("inf")
+    a.update(0.016)
+    a.net.poll_invitations.assert_called_once()
+    a.receive("invitations", dict(active="OLD123", invited="NEW123"))
+    assert a.scene == "home"
+    a.receive("invitations", dict(active=None, invited="NEW123"))
+    assert a.loading == "room" and a.scene == "online"
+    a.net.request.assert_called_once_with("room", "/rooms/NEW123?invited=true", {}, ticket=a.ticket)
+    a.receive("response", dict(ticket=a.ticket, result=dict(code="NEW123")))
+    assert a.scene == "lobby"
+    a.net.open.assert_called_once_with("NEW123")
+    a.receive("invitations", dict(active=None, invited="OTHER1"))
+    assert a.scene == "lobby" and not a.loading
+
+
+def test_room_expires_in_open_menu(desktop):
+    """Restore manual code entry when the previous room expires in the background."""
+    a = desktop
+    a.action("online")
+    a.receive("response", dict(ticket=a.ticket, result=dict(active="OLD123", invited=None)))
+    assert a.entry is None
+    a.receive("invitations", dict(active=None, invited=None))
+    assert a.entry is not None
+
+
+def test_late_invite_during_local_play(desktop):
+    """A late background response must leave a local match alone."""
+    a = desktop
+    a.start_local(0)
+    a.receive("invitations", dict(active=None, invited="NEW123"))
+    assert a.scene == "board" and not a.loading
+
+
+def test_lobby_controls(desktop, monkeypatch):
+    """Exercise actual click targets, the clipboard payload and acknowledged settings."""
+    import pygame as pg
+
+    a = desktop
+    a.go("online")
+    a.receive("room", dict(code="ABC123"))
+    member = dict(me=True, side=0, nickname="Host", online=True, avatar="shu", rating=1000, ready=None)
+    packet = dict(
+        code="ABC123", host=True, members=[member], match="", friendly=dict(timed=True, limited=True)
+    )
+    a.packet(packet)
+    a.draw(0.016)
+    copied = {}
+    monkeypatch.setattr(pg.scrap, "init", lambda: None)
+    monkeypatch.setattr(pg.scrap, "put", copied.__setitem__)
+    a.action(a.ui.action_at((720, 277)))
+    assert copied[pg.SCRAP_TEXT] == b"ABC123\x00"
+    a.action(a.ui.action_at((720, 426)))
+    settings = dict(timed=False, limited=True)
+    a.net.send.assert_called_once_with(dict(type="settings", **settings))
+    a.packet(packet)
+    assert a.lobby_action
+    a.packet({**packet, "friendly": settings})
+    assert not a.lobby_action
+    a.action(("ready", False))
+    a.net.send.assert_called_with(dict(type="ready", ranked=False, friendly=settings))
+
+
 def test_room_wait_and_cancel(desktop):
     """Debounce room creation, warn on delay and ignore replies after exit."""
     a = desktop

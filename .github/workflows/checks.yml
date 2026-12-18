@@ -95,6 +95,6 @@ jobs:
           mv launcher/*.exe ./
           python3 ../deploy/verify.py . "$GITHUB_REF_NAME"
           sha256sum ./*.exe > launcher.sha256
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file ../src/sway_game/content/patch.md \
             --title "SWAY Remastered ${GITHUB_REF_NAME#v}" \
             ./*.zip ./*.sha256 ./*.exe latest.json launcher-latest.json

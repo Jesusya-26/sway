@@ -35,6 +35,8 @@ datas = [
     (str(root / "resources/launcher"), "resources/launcher"),
     (str(root / "resources/fonts"), "resources/fonts"),
     (str(root / "src/sway_game/content/cards.json"), "sway_game/content"),
+    (str(root / "src/sway_game/content/rules.json"), "sway_game/content"),
+    (str(root / "src/sway_game/content/patch.md"), "sway_game/content"),
 ] + copy_metadata("keyring")
 a = Analysis(
     ["launcher.py"],

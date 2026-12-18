@@ -34,6 +34,7 @@ class Room:
         self.results: dict | None = None
         self.persisting = False
         self.ranked = False
+        self.friendly = dict(timed=True, limited=True)
         self.ids: list[int] = []
         self.budgets: dict[int, float] = {}
         self.seen: set[tuple[int, str]] = set()
@@ -118,7 +119,11 @@ class Room:
         if self.side:
             self.ids.reverse()
         self.ranked = all(self.ready.values())
-        self.engine = GameEngine(first)
+        self.engine = GameEngine(
+            first,
+            timed=self.ranked or self.friendly["timed"],
+            limited=self.ranked or self.friendly["limited"],
+        )
         self.since = self.last = monotonic()
         self.duration = 0.0
         self.budgets = dict.fromkeys(self.ids, 180.0)
@@ -165,7 +170,17 @@ class Room:
         kind = msg.get("type")
         if kind == "sync":
             return
-        if kind == "ready" and type(msg.get("ranked")) is bool:
+        if kind == "settings" and uid == self.host and not self.engine:
+            if type(msg.get("timed")) is not bool or type(msg.get("limited")) is not bool:
+                raise IllegalAction("Проверьте настройки матча")
+            settings = dict(timed=msg["timed"], limited=msg["limited"])
+            if settings != self.friendly:
+                self.friendly = settings
+                self.ready.clear()
+        elif kind == "ready" and type(msg.get("ranked")) is bool:
+            # Older clients can only agree to the original rules.
+            if not msg["ranked"] and msg.get("friendly", dict(timed=True, limited=True)) != self.friendly:
+                raise IllegalAction("Настройки изменились. Проверьте их и подтвердите готовность.")
             self._ready(uid, msg["ranked"])
         elif kind == "start" and uid == self.host:
             self.start()
@@ -236,6 +251,7 @@ class Room:
             members=members,
             match=self.match,
             ranked=self.ranked,
+            friendly=self.friendly.copy(),
         )
         if self.engine:
             data.update(

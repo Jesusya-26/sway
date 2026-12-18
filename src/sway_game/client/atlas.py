@@ -2,8 +2,9 @@
 
 import pygame as pg
 
+from sway_game.client import resources
 from sway_game.client.audio import samples
-from sway_game.client.ui import BRASS, GOLD, INK, IVORY, NIGHT
+from sway_game.client.ui import BRASS, GOLD, INK, IVORY, NIGHT, wrapped_lines
 from sway_game.content import CARDS, VILLAGES
 from sway_game.core.models import PRICE
 
@@ -165,7 +166,13 @@ def details(a, key, c=None):
     if not a.game and d.ability != "–":
         u.button("Показать", (1179, 459, 139, 38), ("demo", "ability"), "plain", size=17)
     u.text(d.ability if d.ability != "–" else "Нет", 550, 511, 24, INK, True, "left", 740)
-    u.wrap(d.description, 550, 550, 765, 20, INK, 25)
+    for size in (20, 19, 18, 17, 16):
+        lines = list(wrapped_lines(d.description, resources.font(u.px(size)), u.px(765)))
+        if len(lines) <= 4 or size <= 18 and len(lines) <= 5:
+            break
+    leading = min(25, 80 / max(1, len(lines) - 1))
+    for i, line in enumerate(lines):
+        u.text(line, 550, 547 + leading * i, size, INK, False, "left", 765)
     u.line(550, 641, 1318, 641, LINE)
     if c and c["bar"]:
         u.text("СИНЕРГИЯ", 550, 690, 18, CARMINE, True, "left")

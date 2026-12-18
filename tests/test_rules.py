@@ -41,6 +41,27 @@ def test_character(key, game):
     assert not any(cmd.action == "move" for cmd in choices(s, c))
 
 
+def test_owl_stay(game):
+    """Keep the full bonus at the origin even if every adjacent point is full."""
+    s = game.state
+    owl = s.spawn("akito", 0, 0)
+    ally = s.cards[1]
+    ally.point = s.cards[7].point = 0
+    ally.pace = 0
+    for point in (1, 3):
+        for _ in range(3):
+            s.spawn("shu", 0, point)
+    stay = Command("owl", owl.id, ally.id, 0)
+    assert stay not in choices(s, owl)
+    s.players[0].turns = 1
+    assert [x for x in choices(s, owl) if x.action == "owl"] == [stay]
+    game.submit(0, stay)
+    assert ally.point == 0 and ally.pace == 2 and owl.chakra == 4
+    assert s.log[-1].kind == "ability"
+    with pytest.raises(IllegalAction):
+        game.submit(0, stay)
+
+
 def test_board(game):
     """Exercise first-turn limits, contested exits, capacity and point control."""
     s = game.state

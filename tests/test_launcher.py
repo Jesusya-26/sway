@@ -221,6 +221,45 @@ def test_device_flow(monkeypatch, tmp_path):
         pg.display.quit()
 
 
+def test_launcher_invitation(monkeypatch, tmp_path):
+    """Start the game after a confirmed join and suppress a duplicate while it runs."""
+    import pygame as pg
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import launcher
+
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setattr(launcher.resources, "HOME", tmp_path)
+    monkeypatch.setattr(launcher.Launcher, "start", Mock())
+    net = Mock(url="https://game.test", inbox=SimpleQueue())
+    monkeypatch.setattr(launcher, "Network", lambda address: net)
+    run = Mock()
+    run.return_value.poll.return_value = None
+    monkeypatch.setattr(launcher.subprocess, "Popen", run)
+    pg.display.init()
+    pg.font.init()
+    try:
+        app = launcher.Launcher(pg.display.set_mode((960, 540)))
+        app.version = "1.5.1"
+        app.options["keep_launcher"] = True
+        net.inbox.put(("restore", dict(nickname="Player")))
+        app.tick()
+        net.poll_invitations.assert_called_once()
+        invitation = ("invitations", dict(invited="NEW123", active=None))
+        net.inbox.put(invitation)
+        app.tick()
+        net.request.assert_called_with("accepted", "/rooms/NEW123?invited=true", {})
+        assert not run.called
+        net.inbox.put(("accepted", {"code": "NEW123"}))
+        app.tick()
+        assert run.call_args.kwargs["env"]["SWAY_ROOM"] == "NEW123"
+        net.inbox.put(invitation)
+        app.tick()
+        assert run.call_count == 1 and not app.pending_room
+    finally:
+        pg.display.quit()
+
+
 def test_game_handoff(monkeypatch):
     """Reconnect to the launcher's reserved seat once the game restores its session."""
     monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")

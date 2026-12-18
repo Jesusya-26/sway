@@ -73,15 +73,19 @@ class ActionOptions:
         return moves
 
     def support(self) -> list[Command]:
-        """Offer one owl-assisted step per eligible ally and available destination."""
+        """Offer the speed bonus in place, with an optional legal step."""
         if self.card.used or not self.player.turns:
             return []
-        return [
-            Command("owl", self.card.id, ally.id, point)
-            for ally in self.allies
-            if ally is not self.card and not ally.blocked and ally.pace + 2 >= cost(self.state, ally)
-            for point in self.destinations(ally)
-        ]
+        commands = []
+        for ally in self.allies:
+            if ally is self.card:
+                continue
+            commands.append(Command("owl", self.card.id, ally.id, ally.point))
+            if not ally.blocked and ally.pace + 2 >= cost(self.state, ally):
+                commands.extend(
+                    Command("owl", self.card.id, ally.id, point) for point in self.destinations(ally)
+                )
+        return commands
 
     def techniques(self) -> list[Command]:
         """Resolve healing, attacks and character-specific alternatives with positive chakra."""

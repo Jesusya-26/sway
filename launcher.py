@@ -21,7 +21,8 @@ if not getattr(sys, "frozen", False):
 
 from sway_game import LAUNCHER_VERSION, PHOTO_SIZE, SERVER
 from sway_game.client import dashboard, resources, scenes, updates
-from sway_game.client.network import Network
+from sway_game.client.network import Network, invitation_code
+from sway_game.client.patch import PatchNotes
 
 FROZEN = getattr(sys, "frozen", False)
 DIRECTORY = Path(sys.executable).parent if FROZEN else resources.ROOT / "artifacts"
@@ -57,12 +58,15 @@ class Launcher:
         self.device = {}
         self.profile = {}
         self.error = ""
+        self.session_status = ""
         self.status = ""
         self.release = None
         self.busy = ""
         self.done = 0
         self.results = SimpleQueue()
         self.version = updates.current(self.root)
+        self.notes = PatchNotes(self.root, self.version)
+        self.show_patch = bool(self.version and self.notes.unread())
         self.net = None
         defaults = (
             json.loads((resources.ROOT / "launcher-defaults.json").read_text("utf8")) if FROZEN else {}
@@ -77,6 +81,7 @@ class Launcher:
         self.override = os.getenv("SWAY_UPDATES", defaults.get("updates") or str(self.feed)).rstrip("/")
         self.online = None
         self.room = self.invited = ""
+        self.copied_until = 0.0
         self.ranks = []
         self.scroll = 0
         self.next_presence = 0.0
@@ -100,6 +105,7 @@ class Launcher:
             self.net.close()
         self.net = net
         self.address = net.url
+        self.session_status = ""
         self.profile = {}
         self.online = None
         self.room = self.invited = ""
@@ -176,7 +182,19 @@ class Launcher:
         """Handle menu commands and invalidate abandoned login challenges."""
         self.error = ""
         self.dirty = True
-        if key.startswith("field:"):
+        if key == "patch":
+            self.notes.page = 0
+            self.scene = "patch"
+            self.show_patch = False
+            self.ui.targets.clear()
+            self.ui.pressed = None
+        elif key in ("patch_prev", "patch_next"):
+            self.notes.page += 1 if key == "patch_next" else -1
+        elif key == "back" and self.scene == "patch":
+            self.notes.dismiss()
+            self.scene = "home"
+            self.ui.targets.clear()
+        elif key.startswith("field:"):
             self.focus = key[6:]
             self.caret = len(self.fields[self.focus])
             self.select_all = False
@@ -226,6 +244,7 @@ class Launcher:
                 key = "edit"
             self.scene = key
             if key == "login":
+                self.session_status = ""
                 self.net.request("device", "/device", {})
             elif key == "ranking":
                 self.ranks = []
@@ -271,6 +290,12 @@ class Launcher:
                 return
             self.pending_room = True
             self.net.request("room", "/rooms", {"side": int(key[-1])})
+        elif key == "copy_code" and self.room:
+            try:
+                resources.copy_text(self.room)
+                self.copied_until = time.monotonic() + 2
+            except pg.error:
+                self.error = "Буфер обмена недоступен"
         elif key in ("join", "invite"):
             if self.pending_lookup or self.pending_room or self.room:
                 return
@@ -381,10 +406,23 @@ class Launcher:
         self.options = self.draft
         self.root = folder
         self.version = updates.current(self.root)
+        self.notes = PatchNotes(self.root, self.version)
+        self.show_patch = bool(self.version and self.notes.unread())
         self.next_presence = 0
         self.action("home")
         if not self.version and not self.release:
             self.start("check")
+
+    def can_accept_invitation(self) -> bool:
+        """Let a running game handle its own links and leave editors undisturbed."""
+        return bool(
+            self.profile.get("nickname")
+            and self.scene in ("home", "patch", "profile", "rooms", "ranking")
+            and not self.game
+            and self.busy not in ("upgrade", "install")
+            and not self.pending_lookup
+            and not self.pending_room
+        )
 
     def tick(self):
         """Apply queued events and keep at most one poll in flight."""
@@ -431,6 +469,10 @@ class Launcher:
                 self.release = data
             else:
                 self.version = data
+                self.notes = PatchNotes(self.root, self.version)
+                self.show_patch = self.notes.unread()
+        if self.show_patch and self.scene == "home" and not self.game and not self.error:
+            self.action("patch")
         if not self.net:
             return
         while not self.net.inbox.empty():
@@ -438,18 +480,23 @@ class Launcher:
             name, data = self.net.inbox.get()
             if name == "portrait":
                 resources.register_photo(data["key"], data["pixels"])
+            elif name in ("restoring", "session_warning"):
+                self.session_status = data
             elif name == "error":
                 self.saving = False
                 self.pending_lookup = self.pending_room = False
                 self.error = data
                 self.device = {}
             elif name == "logout":
+                self.session_status = ""
                 self.pending_lookup = self.pending_room = False
                 self.profile = {}
                 self.online = None
                 self.room = self.invited = ""
                 self.action("home")
             elif name in ("restore", "profile", "edited", "refresh"):
+                if name == "restore":
+                    self.session_status = ""
                 self.profile = data
                 if self.scene == "login":
                     self.action(self.after_login if data.get("nickname") else "edit")
@@ -459,13 +506,22 @@ class Launcher:
                         self.action("profile")
                     self.next_presence = 0
                     pg.key.stop_text_input()
-            elif name == "lookup":
-                self.pending_lookup = False
+            elif name in ("lookup", "invitations"):
+                if name == "lookup":
+                    self.pending_lookup = False
+                if not self.can_accept_invitation():
+                    continue
                 self.room = data.get("active") or ""
-                self.invited = data.get("invited") or ""
-            elif name == "room":
+                self.invited = invitation_code(data)
+                if self.invited and self.version:
+                    self.pending_room = True
+                    self.net.request("accepted", f"/rooms/{self.invited}?invited=true", {})
+            elif name in ("room", "accepted"):
                 self.pending_room = False
                 self.room = data["code"]
+                self.invited = ""
+                if name == "accepted" and self.can_accept_invitation():
+                    self.action("enter")
             elif name == "presence":
                 self.online = data["rows"]
                 self.last_presence = time.monotonic()
@@ -497,6 +553,8 @@ class Launcher:
                 elif self.net.token:
                     self.device = {}
                     self.net.request("profile", "/profile")
+        if self.can_accept_invitation():
+            self.net.poll_invitations()
         if time.monotonic() - self.last_presence > 60:
             self.online = None
         if self.profile and time.monotonic() >= self.next_presence:

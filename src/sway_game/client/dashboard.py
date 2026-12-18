@@ -1,5 +1,6 @@
 """Shinobi Way desktop launcher views."""
 
+import time
 from functools import lru_cache
 
 import pygame as pg
@@ -171,6 +172,8 @@ def _home(a):
     u.text("SHINOBI WAY", 120, 219, 19, TEXT, True, "left")
     u.inscription("SWAY", 282, 316, 137, TEXT, 0, "logo")
     u.inscription("REMASTERED", 282, 405, 23, TEXT, 7)
+    if a.notes.text:
+        _button(u, "Что нового", (738, 165, 205, 52), "patch")
     if a.game:
         u.text("Игра запущена", 100, 523, 24, TEXT, True, "left")
     elif a.busy in ("install", "upgrade"):
@@ -238,6 +241,22 @@ def _home(a):
             _button(u, "Папка установки", (1045, 678, 314, 63), "settings")
         else:
             _button(u, "Проверить обновления", (1045, 678, 314, 63), "check")
+
+
+def _patch(a):
+    u = a.ui
+    u.dim(185)
+    _panel(u, (132, 62, 1176, 686), PANEL, 22)
+    u.rect((191, 95, 5, 36), RED)
+    u.text("Что нового", 216, 112, 36, TEXT, True, "left")
+    u.text("SWAY   /   " + a.notes.version, 1245, 115, 21, GRAY, True, "right")
+    u.line(191, 153, 1245, 153, EDGE)
+    count = a.notes.draw(u, _font(u.px(20), False), "#ff897e", TEXT)
+    if a.notes.page > 0:
+        _button(u, "Назад", (191, 666, 140, 52), "patch_prev")
+    if a.notes.page + 1 < count:
+        _button(u, "Далее", (453, 666, 140, 52), "patch_next")
+    _button(u, "Закрыть", (1002, 663, 243, 58), "back", True)
 
 
 def _field(a, x, y, w, label, key="code"):
@@ -412,6 +431,9 @@ def _rooms(a):
     if a.room:
         u.text("Код вашей комнаты", 720, 310, 26, GRAY)
         u.inscription(a.room, 720, 408, 78, TEXT, 11)
+        u.hit((490, 347, 460, 110), "copy_code")
+        copied = time.monotonic() < a.copied_until
+        _button(u, "Код скопирован" if copied else "Скопировать код", (578, 461, 284, 52), "copy_code")
         _button(
             u,
             "Запустить игру" if a.version else "К установке",
@@ -494,6 +516,11 @@ def draw(a):
         _profile(a)
     else:
         _home(a)
-    if a.error:
+    if a.scene == "patch":
+        _patch(a)
+        return
+    if a.error or a.session_status:
         u.rect((220, 596 if a.scene == "home" else 753, 1000, 48), "#40232c")
-        u.text(a.error, 720, 620 if a.scene == "home" else 777, 22, "#ffcdc9", width=970)
+        u.text(
+            a.error or a.session_status, 720, 620 if a.scene == "home" else 777, 22, "#ffcdc9", width=970
+        )

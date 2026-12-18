@@ -61,6 +61,12 @@ def settings():
     return opts
 
 
+def copy_text(text: str) -> None:
+    """Copy a room code or Telegram link to the desktop clipboard."""
+    pg.scrap.init()
+    pg.scrap.put(pg.SCRAP_TEXT, (text + "\x00").encode())
+
+
 def save(opts):
     """Write user preferences as UTF-8 JSON, keeping session credentials in the OS keyring."""
     HOME.mkdir(exist_ok=True, parents=True)

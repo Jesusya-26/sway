@@ -13,6 +13,8 @@ datas.extend(
     [
         (str(assets / "back_and_buttons/icon.jpg"), "resources/back_and_buttons"),
         (str(root / "src/sway_game/content/cards.json"), "sway_game/content"),
+        (str(root / "src/sway_game/content/rules.json"), "sway_game/content"),
+        (str(root / "src/sway_game/content/patch.md"), "sway_game/content"),
     ]
 )
 for package in ("pygame_gui", "pygame"):

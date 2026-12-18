@@ -5,6 +5,15 @@ from sway_game.core.models import Command
 from sway_game.protocol import view
 
 
+def test_editable_chapters(tmp_path):
+    """Display edited titles and paragraph breaks without changes to the scene."""
+    from sway_game import content
+
+    path = tmp_path / "rules.json"
+    path.write_text('{"Глава": ["Первый абзац", "Второй абзац"]}', "utf8")
+    assert content.load_rules(path) == [("Глава", "Первый абзац\n\nВторой абзац")]
+
+
 def test_spectator_and_handoff(monkeypatch, tmp_path):
     """Verify spectator controls, interrupted target selection and timer behavior during handoff."""
     for k in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER"):

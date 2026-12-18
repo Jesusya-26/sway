@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+RULES_PATH = Path(__file__).with_name("rules.json")
+
 
 @dataclass(frozen=True, slots=True)
 class CardDefinition:
@@ -30,6 +32,12 @@ class CardDefinition:
     technique: str = ""
     synergy: tuple[str, ...] = ()
     ability: str = ""
+
+
+def load_rules(path: Path = RULES_PATH) -> list[tuple[str, str]]:
+    """Keep chapter order and separate paragraphs in the game manual."""
+    chapters = json.loads(path.read_text("utf8"))
+    return [(title, "\n\n".join(paragraphs)) for title, paragraphs in chapters.items()]
 
 
 def _load():

@@ -770,7 +770,7 @@ wheels = [
 
 [[package]]
 name = "sway-remastered"
-version = "1.5.1"
+version = "1.5.2"
 source = { virtual = "." }
 dependencies = [
     { name = "httpx" },

@@ -20,7 +20,8 @@ import pygame_gui as gui
 from sway_game.client import battle, resources, scenes
 from sway_game.client.animations import Playback
 from sway_game.client.audio import Audio
-from sway_game.client.network import SNAPSHOT_TIMEOUT, Network
+from sway_game.client.network import SNAPSHOT_TIMEOUT, Network, invitation_code
+from sway_game.client.patch import PatchNotes
 from sway_game.client.resources import ASSETS, HOME, image, register_photo, release, save, settings
 from sway_game.client.transitions import Transition
 from sway_game.client.ui import GOLD, SIZE, Canvas
@@ -95,8 +96,11 @@ class Application:
         self.message = ""
         self.until = 0.0
         self.reset_match()
+        self.notes = PatchNotes()
         if restore_session:
             self.restore()
+            if not self.launch_room and self.notes.unread():
+                self.go("patch")
 
     def restore(self):
         """Close the previous worker and load credentials scoped to the configured endpoint."""
@@ -158,7 +162,7 @@ class Application:
         self.message = msg
         self.until = time.monotonic() + 3.4
 
-    def go(self, scene):
+    def go(self, scene, *, lookup=True):
         """Switch scenes and rebuild input targets and text fields for the destination.
 
         Cancel pending login work when leaving its screen. Suppress transitions during handoff
@@ -197,7 +201,7 @@ class Application:
         }
         if not self.game and scene in fields and not (scene == "online" and self.rooms.get("active")):
             self.make_field(*fields[scene])
-        if scene == "online":
+        if scene == "online" and lookup:
             self.request("lookup", "/rooms")
 
     def make_field(self, value, limit):
@@ -330,6 +334,10 @@ class Application:
         if self.modal or self.pending or self.moving:
             self.cancel()
             return
+        if self.scene == "patch":
+            self.notes.dismiss()
+            self.go("home")
+            return
         if self.scene == "point":
             self.point = -1
             self.go("board")
@@ -434,6 +442,8 @@ class Application:
             self.offline
             or new
             or data.get("error")
+            or self.lobby_action == "settings"
+            and data.get("friendly") == self.vote
             or self.lobby_action == "ready"
             and any(m["me"] and m["ready"] == self.vote for m in data["members"])
         ):
@@ -497,7 +507,7 @@ class Application:
                 return
         if name == "portrait":
             register_photo(data["key"], data["pixels"])
-        elif name == "error":
+        elif name in ("error", "session_warning", "restoring") and data:
             self.notice(data)
         elif name == "offline" and self.await_room:
             self.reset_pointer()
@@ -544,7 +554,7 @@ class Application:
                 self.go("editor")
             elif name == "restore" and self.launch_room and self.scene == "home":
                 code, self.launch_room = self.launch_room, ""
-                self.go("online")
+                self.go("online", lookup=False)
                 self.action(("join", code))
             elif name == "profile":
                 self.go("profile")
@@ -556,11 +566,21 @@ class Application:
         elif name == "token" and not data.get("pending"):
             self.device = {}
             self.request("profile", "/profile")
-        elif name == "lookup" and self.scene == "online":
-            self.rooms = data
-            if data["active"] and self.entry:
+        elif name in ("invitations", "lookup"):
+            if not self.can_accept_invitation():
+                return
+            code = invitation_code(data)
+            if self.scene == "online" or code:
+                self.rooms = data
+            if code:
+                if self.scene != "online":
+                    self.go("online", lookup=False)
+                self.request("room", f"/rooms/{code}?invited=true", {})
+            elif self.scene == "online" and data.get("active") and self.entry:
                 self.entry.kill()
                 self.entry = None
+            elif self.scene == "online" and not data.get("active") and not self.entry:
+                self.make_field("", 6)
         elif name == "room" and self.scene == "online" and not self.await_room:
             self.await_room = True
             self.last_sync = time.monotonic()
@@ -677,6 +697,11 @@ class Application:
             self.running = False
         elif act in ("back", "info_back"):
             self.back()
+        elif act == "patch":
+            self.notes.page = 0
+            self.go("patch")
+        elif act in ("patch_prev", "patch_next"):
+            self.notes.page += 1 if act == "patch_next" else -1
         elif act == "cancel":
             self.cancel()
         elif act == "chapter":
@@ -899,13 +924,14 @@ class Application:
                 self.request("room", "/rooms/" + code, {})
             else:
                 self.notice("Введите 6 символов кода")
-        elif act == "invite":
+        elif act in ("invite", "copy_code"):
             try:
-                pg.scrap.init()
-                pg.scrap.put(pg.SCRAP_TEXT, (self.room["invite"] + "\x00").encode())
-                self.notice("Приглашение скопировано")
+                resources.copy_text(self.room["invite" if act == "invite" else "code"])
+                self.notice("Приглашение скопировано" if act == "invite" else "Код комнаты скопирован")
             except pg.error:
-                self.notice("Буфер обмена недоступен. Используйте код комнаты.")
+                self.notice("Буфер обмена недоступен")
+        elif act == "friendly_option":
+            self.send_lobby("settings", val)
         elif act == "ready":
             self.send_lobby("ready", val)
         elif act == "start":
@@ -914,14 +940,23 @@ class Application:
             return False
         return True
 
-    def send_lobby(self, action, ranked=None):
+    def send_lobby(self, action, value=None):
         """Wait for the room to reflect a vote or start before sending another one."""
         if self.offline or self.lobby_action or not self.room.get("members"):
             return
         self.sent_at = time.monotonic()
         self.lobby_action = action
-        self.vote = ranked
-        self.transport.send(dict(type=action, ranked=ranked) if action == "ready" else dict(type=action))
+        message = {"type": action}
+        self.vote = value
+        if action == "ready":
+            message["ranked"] = value
+            if not value and "friendly" in self.room:
+                message["friendly"] = self.room["friendly"]
+        elif action == "settings":
+            self.vote = self.room["friendly"].copy()
+            self.vote[value] = not self.vote[value]
+            message.update(self.vote)
+        self.transport.send(message)
 
     def filter(self, mode, name="filter", offset=0):
         """Request a history page and aggregate statistics for the selected match mode."""
@@ -960,6 +995,16 @@ class Application:
                     return
         self.request("ranks", f"/ranking?q={quote(self.search)}&offset={self.page // 2 * 20}")
 
+    def can_accept_invitation(self) -> bool:
+        """Leave matches, unsaved input and foreground requests undisturbed."""
+        return bool(
+            self.profile.get("nickname")
+            and not self.game
+            and not self.await_room
+            and not self.loading
+            and self.scene in ("home", "patch", "online", "profile", "stats", "history", "catalog", "rules")
+        )
+
     def update(self, dt):
         """Drain worker messages, poll pending sign-in and advance clocks and audio by elapsed seconds.
 
@@ -972,6 +1017,8 @@ class Application:
         # A snapshot sets last_sync during receive. Interpolate only after that timestamp.
         now = time.monotonic()
         if self.net:
+            if self.can_accept_invitation():
+                self.net.poll_invitations()
             if (
                 self.await_room
                 and not self.offline

@@ -63,6 +63,74 @@ def room():
     return r
 
 
+@pytest.mark.parametrize(("timed", "limited"), [(False, False), (True, False), (False, True)])
+def test_friendly_options(timed, limited):
+    """Require fresh consent to the host's settings and preserve them for rematches."""
+    r = Room("ABC123", 1, {}, 0)
+    r.join(2, {})
+    r.queues = {1: asyncio.Queue(), 2: asyncio.Queue()}
+    r.receive(2, dict(type="ready", ranked=False))
+    options = dict(timed=timed, limited=limited)
+    change = dict(type="settings", **options)
+    with pytest.raises(IllegalAction):
+        r.receive(2, change)
+    with pytest.raises(IllegalAction):
+        r.receive(1, {**change, "limited": 0})
+    r.receive(1, change)
+    assert not r.ready and r.packet(2)["friendly"] == options
+    with pytest.raises(IllegalAction):
+        r.receive(2, dict(type="ready", ranked=False))
+    for uid in (1, 2):
+        r.receive(uid, dict(type="ready", ranked=False, friendly=options))
+    r.receive(1, dict(type="start"))
+    with pytest.raises(IllegalAction):
+        r.receive(1, change)
+    r.advance(r.last + 121)
+    assert (r.packet(2)["game"]["remaining"] is not None) == timed
+    assert r.engine.state.active == int(timed)
+    while not r.engine.state.reason and r.engine.state.round <= 30:
+        r.engine.end_turn()
+    assert (r.engine.state.reason == "limit") == limited
+    if not limited:
+        r.engine.finish(1, "surrender")
+    r.results = {}
+    for uid in (1, 2):
+        r.receive(uid, dict(type="ready", ranked=False, friendly=options))
+    assert (r.engine.state.timed, r.engine.state.limited) == (timed, limited)
+    r.engine.finish(1, "surrender")
+    r.results = {}
+    for uid in (1, 2):
+        r.receive(uid, dict(type="ready", ranked=True, friendly=options))
+    assert r.ranked and r.engine.state.timed and r.engine.state.limited
+
+
+def test_invite_wakes_waiter_and_expires():
+    """Revalidate an invitation after the client receives the code."""
+    from unittest.mock import Mock
+
+    from sway_game.server.matches import MatchService
+
+    async def scenario():
+        store = Mock()
+        store.player.return_value = dict(nickname="Tester", avatar="shu", rating=1000)
+        service = MatchService(store)
+        code = await service.create(4, 0)
+        waiting = asyncio.create_task(service.watch(6))
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        service.invite(6, service.rooms[code].invite)
+        assert await asyncio.wait_for(waiting, 1) == dict(active=None, invited=code)
+        service.invitations.clear()
+        with pytest.raises(HTTPException) as exc:
+            await service.join(6, code, invited=True)
+        assert exc.value.status_code == 410 and service.occupied(6) is None
+        service.invite(6, service.rooms[code].invite)
+        assert await service.join(6, code, invited=True) == code
+        assert service.lookup(6) == dict(active=code, invited=None)
+
+    asyncio.run(scenario())
+
+
 def test_disconnect(room):
     """Charge separate absences against one shared per-player reconnect allowance."""
     s = room.engine.state

@@ -341,7 +341,9 @@ def dialog(a):
                 "end": "Передать ход сопернику",
             }.get(action, "Подтвердите действие")
         )
-        if cmd.get("point", -1) >= 0:
+        if action == "owl" and c and cmd["point"] == c["point"]:
+            desc += "  ·  +2 скорости без перемещения"
+        elif cmd.get("point", -1) >= 0:
             desc = (desc + " → " if c else "") + POINTS[cmd["point"]]
 
         u.panel((374, 250, 692, 303))

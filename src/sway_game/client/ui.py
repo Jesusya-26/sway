@@ -45,6 +45,20 @@ def swipe(size, color):
     return s
 
 
+def wrapped_lines(text, font, width):
+    """Wrap one paragraph using the physical width of each rendered line."""
+    line = ""
+    for word in text.split():
+        candidate = f"{line} {word}".strip()
+        if line and font.size(candidate)[0] > width:
+            yield line
+            line = word
+        else:
+            line = candidate
+    if line:
+        yield line
+
+
 class Canvas:
     """Draw and hit-test a logical 1440 by 810 layout on a resizable display.
 
@@ -181,18 +195,11 @@ class Canvas:
         """Break text into lines using measured widths and return the final vertical position."""
         f = art.font(self.px(size))
         for para in s.split("\n"):
-            line = ""
-            for word in para.split():
-                test = (line + " " + word).strip()
-                if line and f.size(test)[0] > self.px(width):
-                    self.text(line, x, y, size, color, False, "left", width)
-                    y += leading or size + 8
-                    line = word
-                else:
-                    line = test
-            if line:
+            if not para.strip():
+                y += size * 0.5
+            for line in wrapped_lines(para, f, self.px(width)):
                 self.text(line, x, y, size, color, False, "left", width)
-            y += (leading or size + 8) if line else size * 0.5
+                y += leading or size + 8
         return y
 
     def picture(self, key, b, border=None, thick=2):

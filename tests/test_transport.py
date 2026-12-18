@@ -16,6 +16,113 @@ from sway_game.server.auth import BotAuth
 from sway_game.server.database import Store
 
 
+@pytest.mark.parametrize("failure", ["offline", "busy", "vault", "denied", "expired"])
+def test_restore_after_restart(monkeypatch, failure):
+    """Reopen a saved session and distinguish transient failures from an expired login."""
+    import httpx
+
+    from sway_game.client import network
+
+    vault = {}
+    url = "https://game.test"
+    token = "A" * 43
+    reads = checks = 0
+
+    def load(service, user):
+        nonlocal reads
+        reads += 1
+        if failure == "vault" and reads == 1:
+            raise OSError("locked")
+        return vault.get((service, user))
+
+    def respond(request):
+        nonlocal checks
+        if request.url.path == "/device/token":
+            return httpx.Response(200, json=dict(token=token))
+        assert request.headers["Authorization"] == "Bearer " + token
+        checks += 1
+        if checks == 1:
+            if failure == "offline":
+                raise httpx.ConnectError("offline")
+            if failure != "vault":
+                status = {"busy": 503, "denied": 403, "expired": 401}[failure]
+                return httpx.Response(status, json={"detail": "unavailable"})
+        return httpx.Response(200, json=dict(nickname="Tester"))
+
+    monkeypatch.setattr(network.keyring, "get_password", load)
+    monkeypatch.setattr(network.keyring, "set_password", lambda s, u, v: vault.update({(s, u): v}))
+    monkeypatch.setattr(network.keyring, "delete_password", lambda s, u: vault.pop((s, u)))
+    monkeypatch.setattr(network, "RESTORE_DELAY", 0.01, raising=False)
+    first = network.Network(url)
+    try:
+        first._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        first.request("token", "/device/token", {})
+        assert first.inbox.get(timeout=3) == ("token", {})
+    finally:
+        first.close()
+    second = network.Network(url + "/")
+    try:
+        second._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        second.request("restore", "/profile")
+        name, data = second.inbox.get(timeout=3)
+        if failure in ("expired", "denied"):
+            assert name == "logout"
+            assert bool(vault) == (failure == "denied")
+            assert not second.token
+        else:
+            assert name == "restoring" and data
+            assert second.inbox.get(timeout=3) == ("restore", {"nickname": "Tester"})
+            assert second.token == token
+    finally:
+        second.close()
+
+
+def test_old_session_cannot_erase_new_login(monkeypatch):
+    """An expired launcher request must not erase a newer login saved by the game."""
+    import httpx
+
+    from sway_game.client import network
+
+    saved = ["B" * 43]
+    monkeypatch.setattr(network.keyring, "get_password", lambda *args: saved[0])
+    monkeypatch.setattr(network.keyring, "delete_password", lambda *args: saved.clear())
+    net = network.Network("https://game.test")
+    try:
+        net.token = "A" * 43
+        response = httpx.Response(401, json={"detail": "expired"})
+        net._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
+        net.request("refresh", "/profile")
+        assert net.inbox.get(timeout=3)[0] == "logout"
+        assert not net.token and saved == ["B" * 43]
+    finally:
+        net.close()
+
+
+def test_vault_write_failure_does_not_cancel_login(monkeypatch):
+    """Windows backend exceptions can derive directly from Exception."""
+    import httpx
+
+    from sway_game.client import network
+
+    class VaultError(Exception):
+        """Represent a native CredWrite error outside the OSError hierarchy."""
+
+    def fail(*args):
+        raise VaultError("unavailable")
+
+    monkeypatch.setattr(network.keyring, "set_password", fail)
+    net = network.Network("https://game.test")
+    try:
+        response = httpx.Response(200, json={"token": "T" * 43})
+        net._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
+        net.request("token", "/device/token", {})
+        assert net.inbox.get(timeout=3)[0] == "session_warning"
+        assert net.inbox.get(timeout=3) == ("token", {})
+        assert net.token == "T" * 43
+    finally:
+        net.close()
+
+
 def test_keep_alive(monkeypatch):
     """Repeated profile and account checks should each reuse their first TCP connection."""
     from sway_game.client.network import Network
@@ -105,6 +212,8 @@ def test_silent_socket_reconnects(monkeypatch):
 @pytest.mark.skipif(not os.getenv("SWAY_TEST_DSN"), reason="requires disposable PostgreSQL")
 def test_desktop_transport():
     """Run two actual desktop workers through a friendly loopback game and history lookup."""
+    import httpx
+
     from sway_game.client.network import Network
 
     auth = BotAuth("a" * 40, "test")
@@ -146,15 +255,29 @@ def test_desktop_transport():
             a, b = players
             a.request("room", "/rooms", {"side": 1})
             code = get(a, "room")["code"]
-            b.request("room", "/rooms/" + code, {})
+            a.open(code)
+            payload = get(a, "state")["invite"].split("start=sway_")[1]
+            b.poll_invitations()
+            assert httpx.post(
+                f"http://127.0.0.1:{port}/internal/confirm",
+                headers={"X-Sway-Key": auth.secret},
+                json=dict(payload=payload, user_id=32),
+                trust_env=False,
+            ).is_success
+            assert get(b, "invitations") == dict(active=None, invited=code)
+            b.request("room", "/rooms/" + code + "?invited=true", {})
             get(b, "room")
+            b.open(code)
+            get(b, "state")
+            settings = dict(timed=False, limited=False)
+            a.send(dict(type="settings", **settings))
             for n in players:
-                n.open(code)
-                get(n, "state")
-                n.send({"type": "ready", "ranked": False})
+                get(n, "state", lambda p: p["friendly"] == settings)
+                n.send(dict(type="ready", ranked=False, friendly=settings))
             get(a, "state", lambda p: all(m["ready"] is False for m in p["members"]))
             a.send({"type": "start"})
             packet = get(b, "state", lambda p: "game" in p)
+            assert packet["game"]["remaining"] is None and not packet["game"]["limited"]
             assert packet["game"]["active"] == 1 and packet["game"]["side"] == 0
             a.send(
                 dict(

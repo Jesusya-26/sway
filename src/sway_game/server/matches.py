@@ -24,6 +24,7 @@ class MatchService:
         self.rooms: dict[str, Room] = {}
         self.saved_tasks: set[asyncio.Task] = set()
         self.invitations: dict[int, tuple[Room, float]] = {}
+        self.waiters: dict[int, set[asyncio.Event]] = {}
 
     def occupied(self, uid: int) -> Room | None:
         """Find the user's only active lobby, including a match awaiting persistence."""
@@ -35,6 +36,8 @@ class MatchService:
         if not room:
             raise HTTPException(410)
         self.invitations[uid] = (room, monotonic() + 600)
+        for event in self.waiters.get(uid, ()):
+            event.set()
         room.invite = secrets.token_urlsafe(18)
         room.notify()
 
@@ -48,6 +51,23 @@ class MatchService:
             if expires > monotonic() and self.rooms.get(room.code) is room and room.invite:
                 invited = room.code
         return dict(active=active.code if active else None, invited=invited)
+
+    async def watch(self, uid: int) -> dict:
+        """Wake open menus on bot confirmation, bounding the lifetime of each request."""
+        current = self.lookup(uid)
+        if current["active"] or current["invited"]:
+            return current
+        event = asyncio.Event()
+        waiting = self.waiters.setdefault(uid, set())
+        waiting.add(event)
+        try:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), 6)
+        finally:
+            waiting.remove(event)
+            if not waiting:
+                del self.waiters[uid]
+        return self.lookup(uid)
 
     async def member(self, uid: int) -> dict:
         """Expose only the named player's public lobby fields to the opponent."""
@@ -67,9 +87,11 @@ class MatchService:
                 self.rooms[code] = Room(code, uid, player, side)
                 return code
 
-    async def join(self, uid: int, code: str) -> str:
+    async def join(self, uid: int, code: str, *, invited: bool = False) -> str:
         """Join by room code or restore an existing seat without creating a second one."""
         player = await self.member(uid)
+        if invited and self.lookup(uid)["invited"] != code.upper():
+            raise HTTPException(410, "Приглашение больше не действует")
         room = self.rooms.get(code.upper())
         if not room:
             raise HTTPException(404, "Комната закрыта")

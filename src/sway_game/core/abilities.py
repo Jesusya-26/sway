@@ -159,7 +159,8 @@ class Effects:
             a.chakra -= 1
             b.pace += 2
             self.emit("ability", f"Синамо помогает • {b.name}", a.point, a.key, b.key, visual="owl")
-            self.move(b, cmd.point)
+            if cmd.point != b.point:
+                self.move(b, cmd.point)
         elif act == "heal":
             self.heal(a, b)
         elif act == "mice":

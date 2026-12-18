@@ -186,9 +186,10 @@ def create_app(store=None, auth=None):
         return {"rows": [row for _, row in online.values()] if roster else []}
 
     @app.get("/rooms")
-    async def lookup(uid=Depends(identity)):
+    async def lookup(response: Response, uid=Depends(identity), wait: bool = False):
         """List active and invited room codes visible to the authenticated user."""
-        return matches.lookup(uid)
+        response.headers["Cache-Control"] = "no-store"
+        return await matches.watch(uid) if wait else matches.lookup(uid)
 
     @app.post("/rooms")
     async def create(req: Create, uid=Depends(identity)):
@@ -196,9 +197,9 @@ def create_app(store=None, auth=None):
         return {"code": await matches.create(uid, req.side)}
 
     @app.post("/rooms/{code}")
-    async def join(code: str, uid=Depends(identity)):
+    async def join(code: str, uid=Depends(identity), invited: bool = False):
         """Admit the caller to a vacant seat or restore their existing membership."""
-        return {"code": await matches.join(uid, code)}
+        return {"code": await matches.join(uid, code, invited=invited)}
 
     @app.websocket("/play/{code}")
     async def play(ws: WebSocket, code: str):

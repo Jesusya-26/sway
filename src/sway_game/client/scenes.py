@@ -7,6 +7,7 @@ import pygame as pg
 import qrcode
 
 from sway_game import VERSION
+from sway_game.client import resources
 from sway_game.client.atlas import details as details
 from sway_game.client.ui import (
     BRASS,
@@ -22,35 +23,10 @@ from sway_game.client.ui import (
     VILLAGE,
     WINE,
 )
-from sway_game.content import CARDS, VILLAGES
+from sway_game.content import CARDS, VILLAGES, load_rules
 from sway_game.protocol import REASONS
 
-RULES = [
-    (
-        "Задача лидера",
-        "Выберите деревню. У каждой стороны шесть бойцов и пять бонусов. Первой ходит выбранная деревня.\n\nНаберите 100 очков завоевания (ОЗ) или уничтожьте всех бойцов врага. Если у обеих сторон не осталось карт, объявляется ничья.\n\nВ первый ход можно выставить до трёх разных бойцов из резерва на свои перевалы. На одной точке помещается по три персонажа каждой стороны.",
-    ),
-    (
-        "Перемещение",
-        "Перетащите бойца из резерва или с точки на нужный участок поля. Можно выбрать бойца и направление двумя щелчками. Доступные направления подсвечиваются. Двигайтесь по горизонтали или вертикали за 1 скорость. Если на исходной точке есть враг, уход стоит 2. Райк тратит 1.\n\nВернуться в резерв можно со своего перевала. В резерве в конце вашего хода восстанавливается 1 ХП и 1 чакра до максимума. Скорость обновляется в начале вашего хода.",
-    ),
-    (
-        "Контроль и бонусы",
-        "В конце вашего хода каждая точка, где ваших бойцов больше, чем чужих, приносит ОЗ. При равенстве дохода нет.\n\nСвой перевал   +1 ОЗ\nЧужой перевал   +2 ОЗ\nМост   +2 ОЗ\nПеревал Хорана   +3 ОЗ\n\nНажмите «Взять бонус» для покупки за 25 ОЗ. Оба игрока видят, кому и какая карта выпала. Карта разыгрывается сразу. Эффект может оказаться опасным и для вас.",
-    ),
-    (
-        "Поединок",
-        "На точке выберите своего бойца и цель. Можно атаковать один раз за ход. Выживший противник на той же точке отвечает автоматически. На каждый удар уходит 1 чакра. Без неё ответного урона нет.\n\nУрон до стойкости складывается из оставшейся скорости, чакры и силы техники с учётом синергий. Медики лечат вместо обычной атаки, а в ответ бьют без силы лечебной техники.\n\nНиндзюцу сильнее гендзюцу, гендзюцу сильнее тайдзюцу и кендзюцу, а те сильнее ниндзюцу. Преимущество даёт +1.",
-    ),
-    (
-        "Совет джонинов",
-        "В сети на ход даётся 120 секунд. Совет прибавляет минуту. Его можно созвать дважды за матч, до одного раза за ход. После трёх своих ходов подряд без действия до истечения времени засчитывается поражение.\n\nПосле 30 полных раундов побеждает сторона с большим остатком ОЗ. При равенстве — ничья. При обрыве связи на возврат есть суммарно 180 секунд каждому. Локально часы и лимит включаются отдельно.",
-    ),
-    (
-        "Управление",
-        "Нажмите «Резерв», чтобы увидеть весь отряд. Перетащите карту из веера на подсвеченную точку или выберите карту и точку по очереди. Для возврата перетащите бойца в резерв.\n\nНажмите на название точки, чтобы начать бой. Правая кнопка мыши открывает вашу карту или отменяет выбор. Пробел завершает ход с подтверждением. Esc возвращает назад.\n\nПосле смены хода в локальной игре передайте устройство сопернику.",
-    ),
-]
+RULES = load_rules()
 
 
 FIELDS = {
@@ -129,6 +105,8 @@ def home(a):
         u.hit(account, "login")
     u.text("›", 484, 720, 34, IVORY if u.hot(account) else GOLD)
     u.text("v" + VERSION, 1392, 769, 16, MUTED, False, "right", 230, shadow=True)
+    if a.notes.text:
+        u.button("Что нового", (1202, 689, 190, 49), "patch", size=19)
     u.button("Выход", (1256, 31, 128, 45), "quit", "plain", size=17)
     if a.opts["animation"]:
         t = pg.time.get_ticks() / 1000
@@ -138,6 +116,22 @@ def home(a):
             u.diamond(
                 x + 8 * math.sin(1.3 * t + i), y, 1.3 + i % 3 * 0.45, "#E7A271" if i % 2 else "#A83332"
             )
+
+
+def patch(a):
+    """Overlay the release notes without leaving active controls underneath."""
+    u = a.ui
+    home(a)
+    u.dim(196)
+    u.panel((132, 62, 1176, 686))
+    u.title("Что нового", 191, 113, 38)
+    u.text("SWAY   /   " + a.notes.version, 1245, 115, 21, GOLD, True, "right")
+    u.line(191, 153, 1245, 153, FAINT)
+    count = a.notes.draw(u, resources.font(u.px(20)), GOLD, IVORY)
+    if count > 1:
+        u.button("Назад", (191, 666, 140, 52), "patch_prev", enabled=a.notes.page > 0)
+        u.button("Далее", (453, 666, 140, 52), "patch_next", enabled=a.notes.page + 1 < count)
+    u.button("Закрыть", (1002, 663, 243, 58), "back", "ink", size=22)
 
 
 def team_strip(u, side, x, y, w):
@@ -401,10 +395,8 @@ def online(a):
 def lobby(a):
     """Show both players' connection and mode choices and the host's start controls."""
     u, r = a.ui, a.room
-    u.page("Комната   " + r["code"], "bridge", "leave")
+    u.page("Комната", "bridge", "leave")
     available = bool(r["members"]) and not a.offline and not a.lobby_action
-    if r.get("invite"):
-        u.button("Скопировать приглашение", (882, 38, 353, 50), "invite")
     for i in range(2):
         x = 387 + i * 666
         m = next((v for v in r["members"] if v["side"] == i), None)
@@ -423,9 +415,29 @@ def lobby(a):
         else:
             u.picture("back", (x - 88, 192, 176, 248), BRASS)
             u.text("Ожидание соперника", x, 487, 24, MUTED)
-    u.seal(720, 291, 30)
-    u.text("120 с на ход", 720, 366, 20, IVORY, True)
-    u.text("2 совета    /    30 раундов", 720, 405, 18, MUTED)
+    u.label("Код комнаты", 720, 157, GOLD, "center")
+    u.inscription(r["code"], 720, 212, 43, IVORY, 7)
+    u.hit((557, 177, 326, 65), "copy_code")
+    u.button("Скопировать код", (557, 252, 326, 49), "copy_code", "gold")
+    if r.get("invite"):
+        u.button("Скопировать ссылку ШBot", (557, 310, 326, 46), "invite", size=18)
+    u.label("Товарищеская игра", 720, 382, GOLD, "center")
+    for i, (key, label) in enumerate((("timed", "Таймер хода"), ("limited", "Лимит раундов"))):
+        y = 426 + 54 * i
+        enabled = r.get("friendly", {}).get(key, True)
+        value = ("120 с" if key == "timed" else "30") if enabled else "выкл."
+        if r["host"] and "friendly" in r:
+            u.button(
+                f"{label}   ·   {value}",
+                (557, y - 23, 326, 46),
+                ("friendly_option", key),
+                "plain",
+                available,
+                size=19,
+            )
+        else:
+            u.text(f"{label}   ·   {value}", 720, y, 20)
+    u.text("В рейтинге всегда 120 с и 30 раундов", 720, 528, 17, MUTED)
     for i, label in enumerate(["Товарищеская", "Рейтинговая"]):
         u.button(
             label, (400 + i * 329, 581, 311, 56), ("ready", bool(i)), "red" if i else "plain", available

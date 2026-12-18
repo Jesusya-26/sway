@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 from queue import SimpleQueue
+from time import monotonic
 from urllib.parse import urlparse
 
 import httpx
@@ -20,6 +21,15 @@ log = logging.getLogger(__name__)
 
 # A healthy room sends a snapshot at least once per second, even in the lobby.
 SNAPSHOT_TIMEOUT = 8
+RESTORE_DELAY = 3
+
+
+def invitation_code(data: dict) -> str:
+    """Accept only a six-character invitation for a player without another seat."""
+    code = data.get("invited")
+    if not data.get("active") and isinstance(code, str) and re.fullmatch("[A-Z0-9]{6}", code):
+        return code
+    return ""
 
 
 class Network:
@@ -49,6 +59,8 @@ class Network:
             raise ValueError("Проверьте порт сервера")
         self.host = parsed.hostname
         self.generation = 0
+        self.next_invitation = 0.0
+        self.invitation_job = None
         self.inbox: SimpleQueue[tuple[str, dict | str]] = SimpleQueue()
         self.loop = asyncio.new_event_loop()
         self._client: httpx.AsyncClient | None = None
@@ -100,11 +112,26 @@ class Network:
                 self.token = keyring.get_password(self.service, "session") or ""
             if action == "save":
                 keyring.set_password(self.service, "session", self.token)
-            if action == "clear":
+            # The other desktop process may already have saved a newer session.
+            if (
+                action == "clear"
+                and self.token
+                and keyring.get_password(self.service, "session") == self.token
+            ):
                 keyring.delete_password(self.service, "session")
-        except (keyring.errors.KeyringError, OSError, RuntimeError):
+        except Exception as exc:
+            # WinVault can raise a native pywintypes.error outside the keyring hierarchy.
+            log.warning("Session storage %s failed: %s", action, type(exc).__name__)
+            if action == "load":
+                return False
             if action == "save":
-                self.inbox.put(("error", "Сессия доступна до закрытия игры"))
+                self.inbox.put(
+                    (
+                        "session_warning",
+                        "Не удалось сохранить вход в системе. Сессия действует до закрытия приложения.",
+                    )
+                )
+        return True
 
     def put(self, task, ticket=None):
         """Schedule a coroutine from the UI thread and report background failures without secrets."""
@@ -117,6 +144,17 @@ class Network:
                 self.reply("error", "Не удалось выполнить запрос", ticket)
 
         fut.add_done_callback(done)
+        return fut
+
+    def poll_invitations(self):
+        """Keep one long poll in flight while a menu can accept a bot invitation."""
+        now = monotonic()
+        if now < self.next_invitation or self.invitation_job and not self.invitation_job.done():
+            return
+        self.next_invitation = now + 6
+        self.invitation_job = self.put(
+            self.http("invitations", "/rooms?wait=true", None, None, self.generation, None)
+        )
 
     def reply(self, name, data, ticket):
         """Route scoped desktop replies separately from background and launcher events."""
@@ -135,16 +173,28 @@ class Network:
         """Discard device and poll responses still in flight when leaving the login screen."""
         self.generation += 1
 
-    def forget(self) -> None:
+    def forget(self, *, clear=True) -> None:
         """Clear local credentials before waiting for a potentially unreachable server."""
         self.generation += 1
+        if clear:
+            self.credential("clear")
         self.token = ""
-        self.credential("clear")
         if self.socket_task:
             self.socket_task.cancel()
         self.inbox.put(("logout", {}))
 
     async def http(self, name, path, body, method, generation, ticket):
+        """Retry only startup reads. A new login or logout supersedes delayed responses."""
+        delay = RESTORE_DELAY
+        while True:
+            retry = await self._request_once(name, path, body, method, generation, ticket)
+            if not retry or generation != self.generation:
+                return
+            self.inbox.put(("restoring", retry))
+            await asyncio.sleep(delay)
+            delay = min(30, 2 * delay)
+
+    async def _request_once(self, name, path, body, method, generation, ticket):
         """Send a request, reconcile authentication changes and post a sanitized result.
 
         Ignore stale responses after login cancellation or logout. A failed remote logout is
@@ -154,8 +204,10 @@ class Network:
             if generation != self.generation and name not in ("logout", "preview"):
                 return
             if name == "restore":
-                self.credential("load")
+                if self.credential("load") is False:
+                    return "Хранилище учётных данных недоступно. Повторяем вход…"
                 if not self.token:
+                    self.inbox.put(("restoring", ""))
                     return
             headers = {"Authorization": "Bearer " + self.token} if self.token and name != "preview" else {}
             if name == "logout":
@@ -172,9 +224,14 @@ class Network:
                 return
             if (generation != self.generation and name != "preview") or name == "heartbeat":
                 return
+            if name == "invitations" and not resp.is_success:
+                return
             if resp.status_code in (401, 403) and headers:
-                self.forget()
+                # Only 401 invalidates the session. A bot access denial can be temporary.
+                self.forget(clear=resp.status_code == 401)
                 ticket = None
+            elif name == "restore" and (resp.status_code >= 500 or resp.status_code in (408, 429)):
+                return "Сервер временно недоступен. Повторяем вход…"
             data = resp.json()
             if not isinstance(data, dict):
                 raise ValueError("Invalid response")
@@ -194,7 +251,9 @@ class Network:
             if name != "preview":
                 self.fetch_portraits(data)
         except (httpx.HTTPError, ValueError, TimeoutError):
-            if name == "heartbeat":
+            if name == "restore" and generation == self.generation:
+                return "Нет связи с сервером. Повторяем вход…"
+            if name in ("heartbeat", "invitations"):
                 return
             if name == "logout":
                 self.inbox.put(("error", "Выполнен локальный выход. Сервер не подтвердил отзыв сессии."))
